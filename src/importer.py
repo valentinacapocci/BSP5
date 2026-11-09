@@ -1,0 +1,41 @@
+"""Import local audio by reference; originals are never moved or changed."""
+from pathlib import Path
+import hashlib
+import json
+import shutil
+import subprocess
+from database import put_track
+
+EXTENSIONS = {'.mp3', '.wav', '.flac', '.m4a', '.ogg', '.aac', '.aiff'}
+
+
+def fingerprint(path):
+    # Full content hash also invalidates analysis when a file is replaced.
+    h = hashlib.sha256()
+    with Path(path).open('rb') as file:
+        for block in iter(lambda: file.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def import_audio(paths, report=print):
+    if not shutil.which('ffprobe'):
+        raise RuntimeError('FFprobe is missing. Install the full FFmpeg build on PATH.')
+    ids = []
+    for value in paths:
+        path = Path(value).expanduser().resolve()
+        if not path.is_file() or path.suffix.lower() not in EXTENSIONS:
+            raise ValueError(f'Unsupported or missing audio: {path}')
+        report(f'Importing {path.name}')
+        command = ['ffprobe', '-v', 'error', '-show_format', '-show_streams',
+                   '-of', 'json', str(path)]
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        metadata = json.loads(result.stdout)
+        if not any(s.get('codec_type') == 'audio' for s in metadata.get('streams', [])):
+            raise ValueError(f'No audio stream in {path.name}')
+        duration = float(metadata['format']['duration'])
+        if not 0 < duration < 24 * 3600:
+            raise ValueError('Audio duration must be between zero and 24 hours.')
+        tags = {k.lower(): v for k, v in metadata['format'].get('tags', {}).items()}
+        ids.append(put_track(path, tags.get('title') or path.stem, fingerprint(path), duration))
+    return ids
