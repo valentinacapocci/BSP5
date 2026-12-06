@@ -9,9 +9,13 @@ from structure import (
     phrase_endings,
     keys_compatible,
     groove_similarity,
+    beat_alignment,
+    pitched_overlap_evidence,
 )
 
-RULES_VERSION = 3
+RULES_VERSION = 5
+STAGED_RULES = (3, 4, RULES_VERSION)
+MIN_RATE, MAX_RATE = 0.88, 1.12
 
 
 def nearest_descriptor(analysis, time):
@@ -58,6 +62,46 @@ def a_output_at_source(plan, source):
     return float(np.interp(source, positions, times))
 
 
+def overlap_alignment(a, b, plan):
+    """Compare detected beats in the actual constant-rate part of the curves."""
+    factor = plan["tempo_interpretation"]
+    ramp = plan["ramp_seconds"]
+    arrival = plan["overlap"]
+
+    def mapped(grid, incoming, subdivision):
+        start = plan["b_start"] if incoming else plan["a_blend_start"]
+        end = plan["b_cue"] if incoming else plan["a_switch"]
+        # No detector evidence for the rendered loop accents or filter latency.
+        selected = [beat for beat in grid if start - 0.001 <= beat <= end + 0.001]
+        selected = selected[::-subdivision][::-1]
+        if incoming:
+            return [ramp + (beat - start) / plan["rate"] for beat in selected]
+        return [a_output_at_source(plan, beat) for beat in selected]
+
+    if plan["loop_seconds"] or plan["grid_reliability"] < 0.85:
+        return None
+    step_a, step_b = (2 if factor == 2 else 1), (2 if factor == 0.5 else 1)
+    aa = mapped(a["beats"], False, step_a)
+    bb = mapped(b["beats"], True, step_b)
+    da = mapped(a["downbeats"], False, step_a)
+    db = mapped(b["downbeats"], True, step_b)
+    # Compare the whole proposed overlap, including the arrival downbeat.
+    if not da or not db or max(abs(da[-1] - arrival), abs(db[-1] - arrival)) > 0.005:
+        return None
+    beat = float(np.median(np.diff(aa))) if len(aa) >= 2 else 0
+    return beat_alignment(aa, bb, da, db, beat)
+
+
+def shared_rates(ratio):
+    """Prefer 70% of the tempo gap, constrained by both source rates."""
+    low = max(MIN_RATE, MIN_RATE * ratio)
+    high = min(MAX_RATE, MAX_RATE * ratio)
+    if low > high:
+        return None
+    a_rate = min(high, max(low, 1 + 0.70 * (ratio - 1)))
+    return a_rate, min(MAX_RATE, max(MIN_RATE, a_rate / ratio))
+
+
 def tempo_rules(bpm_a, bpm_b, reliability, style):
     if (
         not bpm_a
@@ -65,6 +109,8 @@ def tempo_rules(bpm_a, bpm_b, reliability, style):
         or reliability < 0.85
         or style == "handover"
     ):
+        if style == "blend":
+            raise ValueError("Beat blending needs a reliable local beat grid.")
         return (
             "stem_handover",
             1.0,
@@ -83,34 +129,16 @@ def tempo_rules(bpm_a, bpm_b, reliability, style):
 
     ratio = bpm_b * factor / bpm_a
 
-    # Prefer changing only A's ending.
-    if 0.88 <= ratio <= 1.12:
+    rates = shared_rates(ratio)
+    if rates is not None:
         return (
-            "beat_blend",
-            ratio,
-            1.0,
-            factor,
-            "Move A toward B; B enters at its original tempo.",
-        )
-
-    # Share a moderate change between A and B.
-    shared = math.sqrt(ratio)
-
-    if (
-        0.88 <= shared <= 1.12
-        and 0.88 <= 1 / shared <= 1.12
-    ):
-        return (
-            "beat_blend",
-            shared,
-            1 / shared,
-            factor,
-            "Share the tempo bridge; B recovers to normal after arrival.",
+            "beat_blend", *rates, factor,
+            "Use a shared pulse biased toward B, then recover to B's original tempo.",
         )
 
     if style == "blend":
         raise ValueError(
-            "This tempo gap cannot be bridged within ±12% per track."
+            "This tempo gap cannot be bridged within Â±12% per track."
         )
 
     return (
@@ -149,7 +177,10 @@ def safe_vocal_end(a, plan, deadline):
         if source_start <= source <= source_end:
             finish = a_output_at_source(plan, source) + 0.10
 
-            if finish <= deadline - 0.025:
+            if finish <= deadline - 0.025 and not any(
+                left < source_end and right > source + 0.001
+                for left, right in regions
+            ):
                 choices.append((source, finish))
 
     if not choices:
@@ -195,7 +226,7 @@ def validate(plan, a, b):
     )
 
     if any(not 0.88 <= rate <= 1.12 for rate in rates):
-        raise ValueError("Tempo adjustment exceeds ±12% per track.")
+        raise ValueError("Tempo adjustment exceeds Â±12% per track.")
 
     if (
         plan["overlap"] <= 0
@@ -222,7 +253,7 @@ def validate(plan, a, b):
                 "The proposed intro loop contains vocal activity."
             )
 
-    if plan.get("rules_version") == RULES_VERSION:
+    if plan.get("rules_version") in STAGED_RULES and plan["strategy"] != "crossfade":
         for key in (
             "ramp_seconds",
             "blend_seconds",
@@ -253,12 +284,66 @@ def validate(plan, a, b):
             + plan["loop_seconds"]
         ) / plan["rate"]
 
-        if abs(b_arrival - plan["blend_seconds"]) > 0.005:
+        if abs(b_arrival + plan.get("b_delay_seconds", 0) - plan["blend_seconds"]) > 0.005:
             raise ValueError(
                 "B arrival does not align with the planned switch."
             )
 
+        if plan.get("rules_version") in (4, RULES_VERSION):
+            delay = plan["b_delay_seconds"]
+            if not 0 <= delay <= plan["blend_seconds"]:
+                raise ValueError("Incoming lead time is outside the transition.")
+            if plan["strategy"] == "beat_blend" and not (plan["beat_alignment"] or {}).get("sustained"):
+                raise ValueError("Beat alignment must hold throughout a beat blend.")
+            if any(left < plan["b_start"] < right for left, right in b.get("vocal_regions", [])):
+                raise ValueError("Incoming introduction cuts a detected vocal beginning.")
+            if any(left < plan["a_switch"] and right > plan["vocal_a_end_source"] + 0.001
+                   for left, right in a.get("vocal_regions", [])):
+                raise ValueError("Outgoing layers cut a detected vocal phrase.")
+
     return plan
+
+
+def arrival_evidence(track, cue, descriptor):
+    """Describe an arrival using existing section, energy, bass and repetition evidence."""
+    novelty = boundary_strength(track, cue)
+    drop = next((item for item in track.get("drops", []) if abs(item["time"] - cue) < 0.08), None)
+    before = nearest_descriptor(track, max(0, cue - 3))["rms"]
+    lift = min(1.0, max(0.0, math.log2((descriptor["rms"] + 0.002) / (before + 0.002))))
+    repeats = sum(
+        (harmony(descriptor["chroma"], other["chroma"]) or 0) >= 0.85
+        and other["rms"] >= 0.55 * descriptor["rms"]
+        for other in track.get("descriptors", [])
+        if 12 <= abs(other["time"] - cue) <= 100
+    ) if novelty >= 0.3 else 0
+    vocal_pickup = any(abs(start - cue) <= 0.45 for start, _ in track.get("vocal_regions", []))
+    if cue == 0:
+        intro = [
+            energy for time, energy in zip(track.get("energy_times", []), track.get("energy", []))
+            if time < 2
+        ]
+        sounding = min(1.0, (sum(intro) / len(intro) if intro else descriptor["rms"]) / 0.055)
+        return "original_opening", 0.22 + 0.45 * sounding, None
+    if drop:
+        return "estimated_drop", 0.50 * novelty + 0.70 * drop["strength"] + 0.20 * lift, drop
+    strength = 0.65 * novelty + 0.20 * lift + 0.12 * vocal_pickup
+    if repeats >= 3 and (lift > 0.2 or vocal_pickup):
+        return "repeated_section_candidate", strength + 0.22, None
+    return "section_entry", strength, None
+
+
+def layer_opportunity(plan):
+    """Describe the fixed pre-arrival window and rhythm evidence for the renderer."""
+    start = plan["ramp_seconds"] + plan["b_delay_seconds"]
+    alignment = plan.get("beat_alignment")
+    groove = plan.get("groove_similarity")
+    rhythm = "arrival_only"
+    if alignment and alignment["sustained"] and groove is not None:
+        if groove >= 0.55:
+            rhythm = "shared"
+        elif groove >= 0.42:
+            rhythm = "staged"
+    return {"start_seconds": start, "percussion": rhythm}
 
 
 def choose(
@@ -297,57 +382,52 @@ def choose(
         return fallback(a, b, near_a, near_b, min_a)
 
     end = min(a["duration"], a["active_end"])
-    target_a = near_a if near_a is not None else end * 0.80
+    target_a = near_a if near_a is not None else end
+    exits = da[(da > min_a + 4) & (da < end - 0.1)]
+    entrances = db[db < b["duration"] - 4]
+    arrivals = {
+        float(cue): arrival_evidence(b, float(cue), nearest_descriptor(b, cue))
+        for cue in (*entrances, 0.0)
+    }
 
-    window = (
-        8.0
-        if near_a is not None
-        else max(12.0, end * 0.20)
-    )
+    endings_a = a.get("phrase_endings") or phrase_endings(a.get("vocal_regions", []), a["duration"])
+    phrase_exits = {
+        ending["time"] + 0.17 for ending in endings_a
+        if min_a + 0.5 < ending["time"] + 0.17 < end - 0.03
+        and (near_a is None or abs(ending["time"] + 0.17 - near_a) <= 8)
+    }
+    if near_a is None:
+        phrase_exits = set(sorted(phrase_exits)[-8:]) | {end - 0.06}
+    if near_a is not None:
+        candidates_a = exits[abs(exits - near_a) <= 8]
+    else:
+        # Bound the pair search while giving measured section exits and the
+        # natural tail independent chances to win.
+        structural = sorted(exits, key=lambda t: (boundary_strength(a, t), t), reverse=True)
+        candidates_a = sorted(set(structural[:8]) | set(exits[-8:]))
 
-    candidates_a = da[
-        (abs(da - target_a) <= window)
-        & (da > min_a + 4)
-        & (da < end - 0.1)
-    ]
-
-    first_voice = next(
-        (
-            region[0]
-            for region in b.get("vocal_regions", [])
-            if region[0] >= db[0]
-        ),
-        None,
-    )
-
-    target_b = (
-        near_b
-        if near_b is not None
-        else (
-            first_voice
-            if first_voice is not None
-            else db[min(4, len(db) - 1)]
+    if near_b is not None:
+        candidates_b = entrances[abs(entrances - near_b) <= 5]
+    else:
+        structural = sorted(
+            entrances,
+            key=lambda t: (arrivals[t][1], -t),
+            reverse=True,
         )
-    )
-
-    drops = b.get("drops", [])
-
-    # A drop needs measured evidence, not just a downbeat label.
-    candidates_b = db[
-        (abs(db - target_b) <= (
-            5 if near_b is not None else 16
-        ))
-        & (db < b["duration"] - 4)
-    ]
+        candidates_b = sorted(set(structural[:10]) | set(entrances[:8]))
+    if near_b is None or near_b < 0.5:
+        candidates_b = [0.0, *candidates_b]
 
     candidates = []
     rejected_vocals = 0
+    grid_exits = set(candidates_a)
+    candidates_a = sorted(grid_exits | phrase_exits)
 
-    for cue_a in candidates_a:
-        bpm_a, reliability_a = local_tempo(a["beats"], cue_a)
-
-        for cue_b in candidates_b:
-            bpm_b, reliability_b = local_tempo(b["beats"], cue_b)
+    tempos_a = {cue: local_tempo(a["beats"], cue) for cue in candidates_a}
+    for cue_b in candidates_b:
+        bpm_b, reliability_b = local_tempo(b["beats"], cue_b)
+        for cue_a in candidates_a:
+            bpm_a, reliability_a = tempos_a[cue_a]
             reliability = min(reliability_a, reliability_b)
 
             try:
@@ -379,7 +459,9 @@ def choose(
             ) > 3.0
 
             melodic_overlap = (
-                compatible is True and not busy_melodies
+                compatible is True
+                and not busy_melodies
+                and pitched_overlap_evidence(desc_a["chroma"], desc_b["chroma"])
             )
 
             groove = groove_similarity(
@@ -391,373 +473,344 @@ def choose(
                 mode == "beat_blend"
                 and groove is not None
                 and groove >= 0.55
-                and factor == 1.0
             )
 
-            main_bars = bars
+            opening = cue_b == 0
+            modes = [mode]
+            if cue_a not in grid_exits:
+                modes = [] if style == "blend" else ["stem_handover"]
+            if style == "auto" and mode == "beat_blend" and cue_a in grid_exits:
+                modes.append("stem_handover")
+            if opening:
+                modes = [] if style == "blend" else ["stem_handover"]
 
-            different_tempos = (
-                bpm_a
-                and bpm_b
-                and abs(bpm_b * factor / bpm_a - 1) > 0.05
-            )
+            for mode in modes:
+                if mode == "beat_blend":
+                    lengths = {bars, 1, 2}
+                    if rhythm_overlap and melodic_overlap and reliability >= 0.9:
+                        lengths.add(4)
+                    if factor == 2:
+                        lengths -= {1}
+                else:
+                    lengths = {1} if opening else {1, 2}
+                for main_bars in sorted(lengths):
+                    ia = int(np.argmin(abs(da - cue_a)))
+                    ib = int(np.argmin(abs(db - cue_b)))
 
-            if mode != "beat_blend" or different_tempos:
-                main_bars = min(main_bars, 2)
+                    if ia < main_bars and not opening:
+                        continue
 
-            if factor == 2:
-                main_bars = max(2, main_bars)
+                    a_begin = float(da[max(0, ia - main_bars)])
 
-            ia = int(np.argmin(abs(da - cue_a)))
-            ib = int(np.argmin(abs(db - cue_b)))
+                    interpretation = factor if mode == "beat_blend" else 1.0
+                    needed_bars = max(1, round(main_bars / interpretation))
+                    b_delay = 0.0
+                    a_rate = b_rate = 1.0
+                    b_index = max(0, ib - needed_bars)
+                    b_start = float(db[b_index])
 
-            if ia < main_bars:
-                continue
+                    loop_start = 0.0
+                    loop_end = 0.0
+                    loop_seconds = 0.0
 
-            a_begin = float(da[ia - main_bars])
+                    missing = 0 if opening else needed_bars - (ib - b_index)
 
-            needed_bars = max(1, round(main_bars / factor))
-            b_index = max(0, ib - needed_bars)
-            b_start = float(db[b_index])
+                    if missing > 0:
+                        # Extend the intro only with a clean vocal-free bar.
+                        clean_bar = (
+                            b_index + 1 < len(db)
+                            and db[b_index + 1] <= cue_b
+                            and not any(
+                                left < db[b_index + 1]
+                                and right > b_start
+                                for left, right in b.get("vocal_regions", [])
+                            )
+                        )
 
-            loop_start = 0.0
-            loop_end = 0.0
-            loop_seconds = 0.0
+                        if not clean_bar:
+                            continue
 
-            missing = needed_bars - (ib - b_index)
+                        loop_start = b_start
+                        loop_end = float(db[b_index + 1])
+                        loop_seconds = (
+                            loop_end - loop_start
+                        ) * missing
 
-            if missing > 0:
-                # Extend the intro only with a clean vocal-free bar.
-                clean_bar = (
-                    b_index + 1 < len(db)
-                    and db[b_index + 1] <= cue_b
-                    and not any(
-                        left < db[b_index + 1]
-                        and right > b_start
+                    if opening:
+                        b_start = 0.0
+                        # A short A-only lead ends at B's first original sample.
+                        b_delay = min(0.7, float(cue_a) - a_begin)
+                    source_b = float(cue_b) - b_start + loop_seconds
+
+                    if source_b < 0.5 and not opening:
+                        continue
+
+                    source_a = float(cue_a) - a_begin
+
+                    if mode == "beat_blend":
+                        # Match actual bar endpoints, not rounded BPM alone.
+                        ratio = source_a / source_b
+
+                        rates = shared_rates(ratio)
+                        if rates is None or loop_seconds:
+                            continue
+                        a_rate, b_rate = rates
+                        blend = source_b / b_rate
+
+                    else:
+                        blend = source_b + b_delay
+                        a_begin = float(cue_a) - blend
+
+                    ramp_start = a_begin
+                    ramp = 0.0
+
+                    if (
+                        mode == "beat_blend"
+                        and abs(a_rate - 1) > 0.001
+                    ):
+                        ramp_index = max(
+                            0,
+                            ia - main_bars - min(main_bars, 2),
+                        )
+
+                        ramp_start = float(da[ramp_index])
+
+                        if ramp_start >= a_begin:
+                            continue
+
+                        ramp = (
+                            2 * (a_begin - ramp_start)
+                            / (1 + a_rate)
+                        )
+
+                    if ramp_start < min_a or ramp_start < 0:
+                        continue
+
+                    overlap = ramp + blend
+                    recovery = 0.0
+                    if abs(b_rate - 1) > 0.001:
+                        recovery = min(8.0, 2 * (b["duration"] - cue_b - 0.65) / (1 + b_rate))
+                        if recovery < 2.5:
+                            continue
+
+                    plan = {
+                        "rules_version": RULES_VERSION,
+                        "strategy": mode,
+                        "a_start": ramp_start,
+                        "a_blend_start": a_begin,
+                        "a_switch": float(cue_a),
+                        "a_end": float(cue_a),
+                        "b_start": b_start,
+                        "b_cue": float(cue_b),
+                        "overlap": overlap,
+                        "blend_seconds": blend,
+                        "b_delay_seconds": b_delay,
+                        "intro_bars": 0 if opening else main_bars,
+                        "ramp_seconds": ramp,
+                        "a_tempo_rate": float(a_rate),
+                        "rate": float(b_rate),
+                        "recovery": recovery,
+                        "tempo_interpretation": interpretation,
+                        "shared_bpm": bpm_a * a_rate if mode == "beat_blend" else None,
+                        "loop_start": loop_start,
+                        "loop_end": loop_end,
+                        "loop_seconds": loop_seconds,
+                        "bpm_a": bpm_a,
+                        "bpm_b": bpm_b,
+                        "grid_reliability": reliability,
+                        "chroma_similarity": harmony(
+                            desc_a["chroma"],
+                            desc_b["chroma"],
+                        ),
+                        "key_a": key_a,
+                        "key_b": key_b,
+                        "keys_compatible": compatible,
+                        "groove_similarity": groove,
+                        "rhythm_overlap": False,
+                        "melodic_overlap": melodic_overlap,
+                        "busy_melodies": busy_melodies,
+                    }
+
+                    alignment = overlap_alignment(a, b, plan)
+                    plan["beat_alignment"] = alignment
+                    if mode == "beat_blend" and not (alignment and alignment["sustained"]):
+                        continue
+                    shared_drums = bool(mode == "beat_blend" and rhythm_overlap)
+                    shared_texture = melodic_overlap and not opening
+                    plan["rhythm_overlap"] = shared_drums
+                    plan["melodic_overlap"] = shared_texture
+
+                    # Retain an incoming vocal region from its beginning.
+                    entries = [
+                        left
+                        for left, right in b.get("vocal_regions", [])
+                        if left >= b_start - 0.001
+                    ]
+
+                    b_voice = entries[0] if entries else b["duration"]
+
+                    crossing = any(
+                        left < b_start < right
                         for left, right in b.get("vocal_regions", [])
                     )
-                )
 
-                if not clean_bar:
-                    continue
+                    if crossing:
+                        continue
 
-                loop_start = b_start
-                loop_end = float(db[b_index + 1])
-                loop_seconds = (
-                    loop_end - loop_start
-                ) * missing
+                    b_voice_time = (
+                        ramp + b_delay
+                        + (b_voice - b_start + loop_seconds) / b_rate
+                    )
 
-            source_b = float(cue_b) - b_start + loop_seconds
+                    plan["vocal_b_entry_source"] = b_voice
+                    plan["vocal_b_entry_seconds"] = max(
+                        0.0,
+                        min(overlap, b_voice_time),
+                    )
 
-            if source_b < 0.5:
-                continue
+                    deadline = min(
+                        overlap - 0.01,
+                        b_voice_time - 0.05,
+                    )
 
-            source_a = float(cue_a) - a_begin
+                    voice_source, voice_end = safe_vocal_end(
+                        a,
+                        plan,
+                        deadline,
+                    )
 
-            if mode == "beat_blend":
-                # Match actual bar endpoints, not rounded BPM alone.
-                ratio = source_a / source_b
+                    if voice_source is None:
+                        rejected_vocals += 1
+                        continue
 
-                if 0.88 <= ratio <= 1.12:
-                    a_rate = ratio
-                    b_rate = 1.0
-                else:
-                    a_rate = math.sqrt(ratio)
-                    b_rate = 1 / math.sqrt(ratio)
+                    beat = 60 / max(bpm_b or 120, 1) / b_rate
+                    percussion_start = ramp if shared_drums else overlap - 0.05
+                    if shared_texture:
+                        other_start = ramp + min(beat, blend * 0.30)
+                        other_exit = min(overlap, max(other_start + 0.12, b_voice_time))
+                    else:
+                        other_start = overlap - min(0.16, beat * 0.30)
+                        other_exit = max(0.05, min(other_start, b_voice_time))
+                    if opening:
+                        percussion_start = other_start = overlap
+                        other_exit = overlap
 
-                if (
-                    not 0.88 <= a_rate <= 1.12
-                    or not 0.88 <= b_rate <= 1.12
-                ):
-                    continue
+                    plan.update(
+                        vocal_a_end_source=voice_source,
+                        vocal_a_end_seconds=voice_end,
+                        a_layer_exits={"vocals": voice_end, "other": other_exit,
+                                       "drums": overlap, "bass": overlap},
+                        b_layer_entries={"drums": percussion_start, "other": other_start,
+                                         "vocals": plan["vocal_b_entry_seconds"]},
+                        bass_exchange_seconds=min(0.14, beat * 0.23) if not opening else 0.06,
+                    )
 
-                blend = source_b / b_rate
+                    energy_db = 20 * math.log10(
+                        max(desc_b["rms"], 1e-6)
+                        / max(desc_a["rms"], 1e-6)
+                    )
 
-            else:
-                blend = source_b
-                a_begin = float(cue_a) - blend
+                    arrival_type, strength, drop = arrivals[cue_b]
+                    novelty_a = boundary_strength(a, cue_a)
+                    phrase = max((
+                        ending["confidence"] * max(0.0, 1 - (cue_a - ending["time"]) / 2.5)
+                        for ending in endings_a if 0 <= cue_a - ending["time"] <= 2.5
+                    ), default=0.0)
+                    distance = (
+                        3 * abs(cue_a - target_a) / 8 if near_a is not None
+                        else (end - cue_a) / 32 + (end - cue_a) / max(end - min_a, 1)
+                    )
+                    incoming_distance = (
+                        2 * abs(cue_b - near_b) / 5 if near_b is not None
+                        else b_start / 30 + cue_b / 85
+                    )
+                    timing = (max(alignment["max_error_seconds"], alignment["drift_seconds"],
+                                  alignment["downbeat_error_seconds"] or 0) / alignment["tolerance_seconds"]
+                              if alignment and mode == "beat_blend" else 0)
+                    intro_cost = 0.0 if opening else 0.18 * abs(main_bars - bars)
+                    if main_bars > 2 and shared_drums and shared_texture:
+                        intro_cost -= 0.58 * min(strength, 1)
+                    if not (shared_drums or shared_texture) and not opening:
+                        intro_cost += 0.17 * (main_bars - 1)
+                        if overlap - b_voice_time < beat:
+                            intro_cost += 0.34
 
-            ramp_start = a_begin
-            ramp = 0.0
+                    score = (distance + incoming_distance + 0.38 * timing
+                             + 0.32 * min(abs(energy_db), 18) / 18 + intro_cost
+                             + (0.20 if mode == "stem_handover" else 0)
+                             + (0.13 if loop_seconds else 0)
+                             - 0.48 * novelty_a - 0.38 * phrase - 1.05 * strength
+                             - (0.10 if shared_drums else 0.0))
+                    if opening and near_b is None:
+                        score += 0.55 if strength >= 0.48 else 0.75
+                    if cue_a not in grid_exits and not opening:
+                        score += 0.10
 
-            if (
-                mode == "beat_blend"
-                and abs(a_rate - 1) > 0.001
-            ):
-                ramp_index = max(
-                    0,
-                    ia - main_bars - min(main_bars, 2),
-                )
+                    plan.update(
+                        score=float(score),
+                        ranking=(score, -strength, bool(loop_seconds)),
+                        energy_difference_db=energy_db,
+                        arrival_type=arrival_type,
+                        arrival_strength=strength,
+                        outgoing_phrase_support=phrase,
+                        drop_evidence=drop,
+                        tease={"enabled": False},
+                        echo={"enabled": False},
+                        reasons=[
+                            tempo_reason if mode == "beat_blend"
+                            else "Use a short stem handover without stretching.",
+                            "Reject cues that would cut a detected outgoing "
+                            "vocal region; use a sustained gap.",
+                            "Exchange low-frequency ownership at the arrival.",
+                            "A ends when B reaches its selected arrival; "
+                            "plan timing backwards from that point.",
+                        ],
+                        warnings=[],
+                    )
 
-                ramp_start = float(da[ramp_index])
-
-                if ramp_start >= a_begin:
-                    continue
-
-                ramp = (
-                    2 * (a_begin - ramp_start)
-                    / (1 + a_rate)
-                )
-
-            if ramp_start < min_a or ramp_start < 0:
-                continue
-
-            overlap = ramp + blend
-
-            plan = {
-                "rules_version": RULES_VERSION,
-                "strategy": mode,
-                "a_start": ramp_start,
-                "a_blend_start": a_begin,
-                "a_switch": float(cue_a),
-                "a_end": float(cue_a),
-                "b_start": b_start,
-                "b_cue": float(cue_b),
-                "overlap": overlap,
-                "blend_seconds": blend,
-                "ramp_seconds": ramp,
-                "a_tempo_rate": float(a_rate),
-                "rate": float(b_rate),
-                "recovery": (
-                    8.0 if abs(b_rate - 1) > 0.001 else 0.0
-                ),
-                "tempo_interpretation": factor,
-                "loop_start": loop_start,
-                "loop_end": loop_end,
-                "loop_seconds": loop_seconds,
-                "bpm_a": bpm_a,
-                "bpm_b": bpm_b,
-                "grid_reliability": reliability,
-                "chroma_similarity": harmony(
-                    desc_a["chroma"],
-                    desc_b["chroma"],
-                ),
-                "key_a": key_a,
-                "key_b": key_b,
-                "keys_compatible": compatible,
-                "groove_similarity": groove,
-                "rhythm_overlap": rhythm_overlap,
-                "melodic_overlap": melodic_overlap,
-                "busy_melodies": busy_melodies,
-            }
-
-            # Retain an incoming vocal region from its beginning.
-            entries = [
-                left
-                for left, right in b.get("vocal_regions", [])
-                if left >= b_start - 0.001
-            ]
-
-            b_voice = entries[0] if entries else b["duration"]
-
-            crossing = any(
-                left < b_start < right and right > cue_b
-                for left, right in b.get("vocal_regions", [])
-            )
-
-            if crossing:
-                continue
-
-            b_voice_time = (
-                ramp
-                + (b_voice - b_start + loop_seconds) / b_rate
-            )
-
-            plan["vocal_b_entry_source"] = b_voice
-            plan["vocal_b_entry_seconds"] = max(
-                0.0,
-                min(overlap, b_voice_time),
-            )
-
-            deadline = min(
-                overlap - 0.01,
-                b_voice_time - 0.05,
-            )
-
-            voice_source, voice_end = safe_vocal_end(
-                a,
-                plan,
-                deadline,
-            )
-
-            if voice_source is None:
-                rejected_vocals += 1
-                continue
-
-            plan.update(
-                vocal_a_end_source=voice_source,
-                vocal_a_end_seconds=voice_end,
-            )
-
-            energy_db = 20 * math.log10(
-                max(desc_b["rms"], 1e-6)
-                / max(desc_a["rms"], 1e-6)
-            )
-
-            drop = next(
-                (
-                    candidate
-                    for candidate in drops
-                    if abs(candidate["time"] - cue_b) < 0.08
-                ),
-                None,
-            )
-
-            novelty_a = boundary_strength(a, cue_a)
-            novelty_b = boundary_strength(b, cue_b)
-
-            distance = (
-                (3 if near_a is not None else 1)
-                * abs(cue_a - target_a)
-                / max(window, 1)
-            )
-
-            score = (
-                distance
-                + abs(cue_b - target_b) / 10
-                - 1.5 * novelty_a
-                - novelty_b
-                - (2 * drop["strength"] if drop else 0)
-                + min(abs(energy_db), 18) / 18
-                + (0.8 if mode == "stem_handover" else 0)
-            )
-
-            tease_mode = (
-                "melodic"
-                if compatible is True
-                else (
-                    "percussion"
-                    if compatible is False
-                    else "texture"
-                )
-            )
-
-            plan.update(
-                score=float(score),
-                energy_difference_db=energy_db,
-                arrival_type=(
-                    "estimated_drop" if drop else "section_entry"
-                ),
-                drop_evidence=drop,
-                tease={
-                    "enabled": (
-                        compatible is not False or rhythm_overlap
-                    ),
-                    "mode": tease_mode,
-                    "gain_db": (
-                        -12.0 if compatible is True else -18.0
-                    ),
-                    "lowpass_hz": (
-                        900.0
-                        if compatible is True
-                        else (
-                            7000.0
-                            if compatible is False
-                            else 1600.0
+                    if busy_melodies:
+                        plan["reasons"].append(
+                            "Both melodic parts have frequent attacks: "
+                            "shorten full-melody overlap even if keys agree."
                         )
-                    ),
-                    "highpass_hz": (
-                        180.0
-                        if compatible is True
-                        else (
-                            2500.0
-                            if compatible is False
-                            else 500.0
+
+                    if compatible is not True:
+                        plan["reasons"].append(
+                            "Key evidence is uncertain or conflicting: "
+                            "restrict simultaneous melodies."
                         )
-                    ),
-                    "source_start": b_start,
-                    "source_end": min(
-                        float(cue_b),
-                        b_start
-                        + (
-                            db[min(b_index + 1, len(db) - 1)]
-                            - b_start
-                        ),
-                    ),
-                },
-                echo={
-                    "enabled": False,
-                    "delay_seconds": (
-                        60 / max(bpm_b or 120, 1) / 2
-                    ),
-                    "feedback": 0.3,
-                    "repeats": 2,
-                },
-                reasons=[
-                    tempo_reason,
-                    "Reject cues that would cut a detected outgoing "
-                    "vocal region; use a sustained gap.",
-                    "Tease incoming material quietly, then reveal it; "
-                    "one bass line remains dominant.",
-                    "A ends when B reaches its selected arrival; "
-                    "plan timing backwards from that point.",
-                ],
-                warnings=[],
-            )
 
-            if busy_melodies:
-                plan["reasons"].append(
-                    "Both melodic parts have frequent attacks: "
-                    "shorten full-melody overlap even if keys agree."
-                )
+                    if shared_drums:
+                        plan["reasons"].append("Introduce B percussion before the low-frequency exchange.")
+                    if shared_texture:
+                        plan["reasons"].append("Introduce compatible instrumental texture ahead of arrival.")
+                    if not shared_drums:
+                        plan["reasons"].append("Exchange percussion near arrival.")
+                    if opening:
+                        plan["reasons"].append("Preserve B's original opening from source time zero.")
 
-            if compatible is not True:
-                plan["reasons"].append(
-                    "Key evidence is uncertain or conflicting: "
-                    "restrict simultaneous melodies."
-                )
+                    if drop:
+                        plan["reasons"].append(
+                            "Measured energy/bass return supports an "
+                            "estimated drop at B arrival."
+                        )
 
-            if not plan["tease"]["enabled"]:
-                plan["reasons"].append(
-                    "No safe pitched tease or shared groove: "
-                    "suppress the teaser for this candidate."
-                )
+                    if loop_seconds:
+                        plan["reasons"].append(
+                            "A clean vocal-free intro bar extends the overlap."
+                        )
 
-            if not rhythm_overlap:
-                plan["reasons"].append(
-                    "Groove evidence does not justify a long "
-                    "dual-drum layer; exchange percussion near arrival."
-                )
+                    plan["warnings"].append(
+                        "Vocal-gap, key and drop decisions are estimates; "
+                        "verify by listening."
+                    )
 
-            if drop:
-                plan["reasons"].append(
-                    "Measured energy/bass return supports an "
-                    "estimated drop at B arrival."
-                )
-            else:
-                plan["warnings"].append(
-                    "B arrival is a section/downbeat candidate, "
-                    "not a confirmed drop."
-                )
-
-            if loop_seconds:
-                plan["reasons"].append(
-                    "A clean vocal-free intro bar extends the overlap."
-                )
-
-            # Echo only when it clears before B's vocal pickup.
-            echo_length = (
-                plan["echo"]["delay_seconds"] * 2 + 0.12
-            )
-
-            if (
-                b_voice_time - voice_end > echo_length + 0.15
-                and voice_end > 0.4
-            ):
-                plan["echo"]["enabled"] = True
-                plan["reasons"].append(
-                    "A short half-beat vocal echo fits wholly "
-                    "before B vocals."
-                )
-
-            plan["warnings"].append(
-                "Vocal-gap, key and drop decisions are estimates; "
-                "verify by listening."
-            )
-
-            candidates.append(validate(plan, a, b))
+                    plan["layer_opportunity"] = layer_opportunity(plan)
+                    candidates.append(validate(plan, a, b))
 
     if not candidates:
+        if style == "auto" and near_a is None and near_b is None:
+            return fallback(a, b, near_a, near_b, min_a)
         raise ValueError(
             f"No safe transition found near these cues "
             f"({rejected_vocals} vocal-cut candidates rejected). "
@@ -767,7 +820,7 @@ def choose(
 
     ordered = sorted(
         candidates,
-        key=lambda candidate: candidate["score"],
+        key=lambda candidate: candidate["ranking"],
     )
 
     plan = ordered[0]
@@ -778,7 +831,15 @@ def choose(
             b_title=b["title"],
         )
 
-    plan["alternatives"] = ordered[1:7]
+    alternatives = ordered[1:5]
+    for test in (
+        lambda item: item["strategy"] != plan["strategy"],
+        lambda item: item["arrival_type"] == "original_opening",
+    ):
+        candidate = next((item for item in ordered[1:] if test(item) and item not in alternatives), None)
+        if candidate is not None:
+            alternatives.append(candidate)
+    plan["alternatives"] = alternatives
 
     return plan
 
@@ -837,10 +898,23 @@ def fallback(a, b, near_a, near_b, min_a=0.0):
     )
 
     start_b = max(0.0, cue_b - overlap)
+    for left, right in b.get("vocal_regions", []):
+        if left < start_b < right:
+            start_b = left
+            break
     cue_b = start_b + overlap
+    outgoing_start = target - overlap
+    if any(
+        max(0, left_a - outgoing_start, left_b - start_b)
+        < min(overlap, right_a - outgoing_start, right_b - start_b)
+        for left_a, right_a in a.get("vocal_regions", [])
+        for left_b, right_b in b.get("vocal_regions", [])
+    ):
+        raise ValueError("The fallback overlap would compete with a detected lead vocal.")
 
     plan = {
         "strategy": "crossfade",
+        "rules_version": RULES_VERSION,
         "a_start": target - overlap,
         "a_switch": target,
         "a_end": target,

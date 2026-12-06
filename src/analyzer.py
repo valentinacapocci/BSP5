@@ -1,5 +1,7 @@
 """CPU-only pretrained Beat This + Demucs, with versioned disk caching."""
+from collections import deque
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import json
 import os
 import subprocess
@@ -42,101 +44,159 @@ def decode(path, target, sr=44100):
         )
 
 
-def prepare(track, report=print):
-    """Reuse cached ML results and refresh measured features when needed."""
+class PreparationCancelled(Exception):
+    """Background work stopped at a checkpoint."""
+
+
+def source_stamp(track):
+    stat = Path(track["path"]).stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def cache_folder(track):
+    return CACHE / f'{track["fingerprint"][:24]}-v{VERSION}'
+
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, data):
+    with TemporaryDirectory(dir=path.parent) as temporary:
+        staged = Path(temporary) / path.name
+        staged.write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
+        staged.replace(path)
+
+
+def audio_frames(path):
+    try:
+        info = sf.info(path)
+        if info.samplerate == 44100 and info.channels == 2:
+            return info.frames
+    except (OSError, ValueError, sf.LibsndfileError):
+        pass
+    return 0
+
+
+def valid_stems(paths, frames):
+    sizes = [audio_frames(paths[stem]) for stem in STEMS]
+    return bool(frames) and all(size > 0 and abs(size - frames) <= 2 for size in sizes)
+
+
+def load_prepared(track):
+    """Read the versioned completion record and verify the referenced audio assets."""
+    result = read_json(cache_folder(track) / "analysis.json")
+    if (
+        result.get("version") == VERSION
+        and result.get("feature_version") == FEATURE_VERSION
+        and result.get("fingerprint") == track["fingerprint"]
+        and isinstance(result.get("duration"), (float, int))
+        and all(isinstance(result.get(key), list) for key in (
+            "beats", "downbeats", "vocal_regions", "descriptors", "boundaries",
+        ))
+    ):
+        try:
+            frames = audio_frames(result["decoded"])
+            if abs(frames - round(result["duration"] * 44100)) <= 2 and valid_stems(result["stems"], frames):
+                return result
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+    return None
+
+
+def separate(decoded, target, report, checkpoint):
+    # Float files without per-stem rescaling preserve relative levels.
+    command = [
+        sys.executable, "-m", "demucs", "-n", "htdemucs", "-d", "cpu",
+        "--shifts", "1", "--float32", "--clip-mode", "none", "-j", "1",
+        "-o", str(target), str(decoded),
+    ]
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4", PYTHONIOENCODING="utf-8")
+    lines = deque(maxlen=12)
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace", env=env, bufsize=1,
+    ) as process:
+        try:
+            for line in process.stdout:
+                checkpoint()
+                if line.strip():
+                    lines.append(line.rstrip())
+                    report(line.strip())
+            if process.wait():
+                raise RuntimeError("Stem separation failed:\n" + "\n".join(lines))
+        finally:
+            if process.poll() is None:
+                process.terminate()
+
+
+def prepare(track, report=print, cancelled=lambda: False):
+    """Reuse verified assets and publish only complete analysis and audio files."""
+    def checkpoint():
+        if cancelled():
+            raise PreparationCancelled()
+
+    checkpoint()
     path = Path(track["path"])
+    stamp = source_stamp(track)
+    if fingerprint(path) != track["fingerprint"] or source_stamp(track) != stamp:
+        raise ValueError(f"{path.name} changed. Import it again to refresh its catalogue entry.")
 
-    if not path.is_file():
-        raise FileNotFoundError(f"Music moved or missing: {path}")
-
-    key = fingerprint(path)
-
-    if key != track["fingerprint"]:
-        raise ValueError(
-            f"{path.name} changed. Import it again to refresh its catalogue entry."
-        )
-
-    folder = CACHE / f"{key[:24]}-v{VERSION}"
+    folder = cache_folder(track)
     folder.mkdir(parents=True, exist_ok=True)
     result_file = folder / "analysis.json"
+    result = load_prepared(track)
+    if result is not None:
+        checkpoint()
+        save_analysis(track["id"], result)
+        report(f'Using cached analysis: {track["title"]}')
+        return result
 
-    if result_file.exists():
-        result = json.loads(result_file.read_text(encoding="utf-8"))
-
-        cache_valid = (
-            result.get("feature_version") == FEATURE_VERSION
-            and all(Path(result["stems"][stem]).is_file() for stem in STEMS)
-        )
-
-        if cache_valid:
-            save_analysis(track["id"], result)
-            report(f'Using cached analysis: {track["title"]}')
-            return result
-
-    report(f'Decoding {track["title"]}')
     decoded = folder / "audio.wav"
-
-    if not decoded.exists():
-        decode(path, decoded)
-
+    frames = audio_frames(decoded)
+    if frames < 44100 or frames / 44100 < track.get("duration", 0) - 0.25:
+        report(f'Decoding {track["title"]}')
+        with TemporaryDirectory(dir=folder) as temporary:
+            staged = Path(temporary) / "audio.wav"
+            decode(path, staged)
+            if audio_frames(staged) < 44100:
+                raise ValueError("Audio is too short or the decode is incomplete.")
+            if source_stamp(track) != stamp:
+                raise ValueError("Source audio changed during decoding.")
+            staged.replace(decoded)
+    checkpoint()
     audio, sr = sf.read(decoded, dtype="float32", always_2d=True)
-
     if len(audio) < sr or not np.isfinite(audio).all():
         raise ValueError("Audio is too short or contains non-finite samples.")
 
     stems_folder = folder / "htdemucs" / "audio"
+    stem_paths = {stem: stems_folder / f"{stem}.wav" for stem in STEMS}
+    if not valid_stems(stem_paths, len(audio)):
+        checkpoint()
+        report(f'Separating {track["title"]}: first use may download model weights')
+        with TemporaryDirectory(dir=folder) as temporary:
+            stage = Path(temporary)
+            separate(decoded, stage, report, checkpoint)
+            staged = stage / "htdemucs" / "audio"
+            if not valid_stems({stem: staged / f"{stem}.wav" for stem in STEMS}, len(audio)):
+                raise ValueError("Stem separation returned incomplete audio.")
+            if not valid_stems(stem_paths, len(audio)):
+                stems_folder.parent.mkdir(exist_ok=True)
+                if stems_folder.exists():
+                    stems_folder.rename(stage / "previous")
+                staged.rename(stems_folder)
 
-    if not all((stems_folder / f"{stem}.wav").exists() for stem in STEMS):
-        report(
-            f'Separating {track["title"]}: first use may download model weights'
-        )
-
-        # Float files without per-stem rescaling preserve relative levels.
-        command = [
-            sys.executable, "-m", "demucs",
-            "-n", "htdemucs",
-            "-d", "cpu",
-            "--shifts", "1",
-            "--float32",
-            "--clip-mode", "none",
-            "-j", "1",
-            "-o", str(folder),
-            str(decoded),
-        ]
-
-        env = os.environ.copy()
-        env["OMP_NUM_THREADS"] = "4"
-        env["MKL_NUM_THREADS"] = "4"
-        env["PYTHONIOENCODING"] = "utf-8"
-
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            bufsize=1,
-        )
-
-        lines = []
-
-        for line in process.stdout:
-            if line.strip():
-                lines.append(line.rstrip())
-                report(line.strip())
-
-        if process.wait():
-            raise RuntimeError(
-                "Stem separation failed:\n" + "\n".join(lines[-12:])
-            )
-
+    checkpoint()
     grid_file = folder / "beats.json"
 
-    if grid_file.exists():
+    grid = read_json(grid_file)
+    if isinstance(grid.get("beats"), list) and isinstance(grid.get("downbeats"), list):
         report(f'Loading cached ML beat grid: {track["title"]}')
-        grid = json.loads(grid_file.read_text(encoding="utf-8"))
 
     else:
         report(f'Detecting ML beats and downbeats: {track["title"]}')
@@ -160,11 +220,12 @@ def prepare(track, report=print):
             "downbeats": np.asarray(downbeats).tolist(),
         }
 
-        grid_file.write_text(json.dumps(grid), encoding="utf-8")
+        write_json(grid_file, grid)
         del tracker
 
+    checkpoint()
     return finish_analysis(
-        track, audio, sr, stems_folder, grid, result_file, report
+        track, audio, sr, stems_folder, grid, result_file, report, checkpoint
     )
 
 
@@ -176,6 +237,7 @@ def finish_analysis(
     grid,
     result_file=None,
     report=print,
+    checkpoint=lambda: None,
 ):
     """Calculate measured features from decoded audio and cached ML outputs."""
     import librosa
@@ -277,7 +339,7 @@ def finish_analysis(
         (other + bass).mean(axis=1),
         orig_sr=sr,
         target_sr=22050,
-    )
+    ) 
 
     drums_mono = librosa.resample(
         drums.mean(axis=1),
@@ -288,6 +350,7 @@ def finish_analysis(
     descriptors = []
 
     for time in downbeats:
+        checkpoint()
         descriptor = window_descriptor(
             harmonic, 22050, time - 4, time + 4
         )
@@ -358,15 +421,8 @@ def finish_analysis(
     }
 
     if result_file:
-        target = Path(result_file)
-        temporary = target.with_suffix(".tmp")
-
-        temporary.write_text(
-            json.dumps(result, allow_nan=False),
-            encoding="utf-8",
-        )
-
-        temporary.replace(target)
+        checkpoint()
+        write_json(Path(result_file), result)
         save_analysis(track["id"], result)
 
     return result

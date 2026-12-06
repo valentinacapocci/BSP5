@@ -1,0 +1,43 @@
+@startuml
+left to right direction
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam defaultFontName Arial
+
+actor Listener
+component "Interface\ngui.py" as UI
+component "Playback controller\nplayer.py" as Player
+component "Buffered PCM playback\npcm_playback.py" as PCM
+component "Background preparation\nOne worker at a time" as Worker
+component "Analyser\nanalyzer.py and structure.py" as Analyzer
+component "Transition planner\ntransition_planner.py" as Planner
+component "BSP audio engine\naudio_engine.py" as Engine
+component "Audio import\nimporter.py" as Import
+database "Catalogue\nSQLite tracks table" as Catalog
+folder "Track asset cache\nDecoded audio, stems, beats, features" as TrackCache
+folder "Session bridge cache\nPlans and rendered WAVs" as BridgeCache
+folder "Original audio files" as Originals
+queue "Audio output\nQt audio sink" as Output
+
+Listener --> UI
+UI --> Player : Queue and transport
+UI --> Catalog : Read library
+UI --> Import : Import audio
+Import --> Catalog : Store track references
+Player --> PCM : Route originals and bridges
+Originals --> PCM : Stream and buffer audio
+PCM --> Output : Continuous PCM submission
+UI --> Player : Schedule imported and unfinished tracks
+Player --> Worker : Prepare priority tracks or a ready pair
+Worker --> Analyzer : Prepare reusable track assets
+Worker --> TrackCache : Read ready assets for pair work
+Originals --> Analyzer : Read when needed
+Analyzer <--> TrackCache : Reuse track assets
+Analyzer --> Catalog : Update analysis metadata
+Worker --> Catalog : Record track failures
+Worker --> Planner : Choose a handover
+Worker --> Engine : Render and check the bridge
+Worker --> BridgeCache : Publish completed bridge
+BridgeCache --> Player : Reuse valid plan and source positions
+BridgeCache --> PCM : Buffer bridge WAV before its entry
+@enduml

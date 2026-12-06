@@ -241,15 +241,6 @@ def local_tempo(beats, time, width=12):
     return bpm, reliability
 
 
-def vocal_cost(regions, time, margin=0.12):
-    return float(
-        any(
-            start - margin < time < end + margin
-            for start, end in regions
-        )
-    )
-
-
 def estimate_key(chroma):
     """Major/minor profile correlation with a heuristic confidence score."""
     notes = np.asarray(chroma, dtype=float)
@@ -436,6 +427,47 @@ def groove_similarity(a, b):
     )
 
     return float(np.dot(x, y) / denominator)
+
+
+def pitched_overlap_evidence(a, b):
+    """Compare coincident pitch classes with semitone neighbours, without transposition."""
+    a, b = np.asarray(a), np.asarray(b)
+    shared = harmony(a, b)
+    if shared is None:
+        return False
+    adjacent = max(harmony(a, np.roll(b, shift)) for shift in (-1, 1))
+    return shared > adjacent
+
+
+def beat_alignment(a, b, down_a, down_b, beat_seconds):
+    """Compare ordered beat intervals and accents in rendered time.
+
+    A sixteenth of a beat is half the spacing of a 32nd note. Requiring
+    agreement inside that window leaves room for detector/renderer error,
+    while rejecting discrepancies large enough to become separate attacks.
+    """
+    if beat_seconds <= 0:
+        return None
+    tolerance = beat_alignment_tolerance(beat_seconds)
+    a, b = np.asarray(a), np.asarray(b)
+    if len(a) < 3 or len(a) != len(b):
+        return None
+    offsets = a - b
+    peak = float(np.max(np.abs(offsets)))
+    drift = float(np.ptp(offsets))
+    accents = len(down_a) >= 2 and len(down_a) == len(down_b)
+    downbeat_error = float(np.max(np.abs(np.subtract(down_a, down_b)))) if accents else None
+    return {
+        "max_error_seconds": peak,
+        "drift_seconds": drift,
+        "downbeat_error_seconds": downbeat_error,
+        "tolerance_seconds": tolerance,
+        "sustained": accents and max(peak, drift, downbeat_error) <= tolerance,
+    }
+
+
+def beat_alignment_tolerance(beat_seconds):
+    return beat_seconds / 16
 
 
 def drop_candidates(

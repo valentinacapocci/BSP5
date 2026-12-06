@@ -3,33 +3,60 @@ from contextlib import closing
 from pathlib import Path
 import json
 import sqlite3
+from tempfile import NamedTemporaryFile
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
 CACHE = DATA / 'cache'
 OUTPUT = ROOT / 'output'
 DB = DATA / 'music.db'
+OBSOLETE_TABLES = ('queue', 'ratings', 'pair_settings')
+
+
+def obsolete_tables(con):
+    return set(OBSOLETE_TABLES).intersection(
+        name for (name,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    )
+
+
+def migrate(con):
+    # The caller holds the writer lock while a second connection backs up.
+    tables = obsolete_tables(con)
+    if not tables:
+        return
+    with NamedTemporaryFile(
+        dir=DB.parent, prefix=f'{DB.name}.pre-migration-', suffix='.bak', delete=False
+    ) as file:
+        backup = Path(file.name)
+    try:
+        with closing(sqlite3.connect(DB)) as source, closing(sqlite3.connect(backup)) as target:
+            source.backup(target)
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
+
+    for table in sorted(tables):
+        con.execute(f'DROP TABLE {table}')
 
 
 def initialise():
     for folder in (DATA, CACHE, OUTPUT):
         folder.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(DB)) as con, con:
-        con.executescript('''
+        columns = {row[1] for row in con.execute('PRAGMA table_info(tracks)')}
+        if 'preparation_error' in columns and not obsolete_tables(con):
+            return
+        con.execute('BEGIN IMMEDIATE')
+        migrate(con)
+        con.execute('''
             CREATE TABLE IF NOT EXISTS tracks (
                 id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL,
                 title TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                duration REAL NOT NULL, analysis TEXT
-            );
-            CREATE TABLE IF NOT EXISTS queue (position INTEGER PRIMARY KEY, track_id INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS pair_settings (a_id INTEGER, b_id INTEGER, settings TEXT NOT NULL,
-                PRIMARY KEY(a_id,b_id));
-            CREATE TABLE IF NOT EXISTS ratings (
-                id INTEGER PRIMARY KEY, created TEXT DEFAULT CURRENT_TIMESTAMP,
-                pair TEXT NOT NULL, mode TEXT NOT NULL,
-                score INTEGER NOT NULL CHECK(score BETWEEN 1 AND 5), note TEXT
+                duration REAL NOT NULL, analysis TEXT, preparation_error TEXT
             );
         ''')
+        if 'preparation_error' not in {row[1] for row in con.execute('PRAGMA table_info(tracks)')}:
+            con.execute('ALTER TABLE tracks ADD COLUMN preparation_error TEXT')
 
 
 def tracks():
@@ -46,40 +73,21 @@ def put_track(path, title, fingerprint, duration):
             ON CONFLICT(path) DO UPDATE SET title=excluded.title,
             duration=excluded.duration,
             analysis=CASE WHEN fingerprint=excluded.fingerprint THEN analysis ELSE NULL END,
-            fingerprint=excluded.fingerprint''', (str(path), title, fingerprint, duration))
+            preparation_error=NULL, fingerprint=excluded.fingerprint''', (str(path), title, fingerprint, duration))
         return con.execute('SELECT id FROM tracks WHERE path=?', (str(path),)).fetchone()[0]
 
 
 def save_analysis(track_id, result):
     with closing(sqlite3.connect(DB)) as con, con:
-        con.execute('UPDATE tracks SET analysis=? WHERE id=?',
-                    (json.dumps(result, allow_nan=False), track_id))
+        fingerprint = result.get('fingerprint')
+        con.execute(
+            """UPDATE tracks SET analysis=?, preparation_error=NULL
+               WHERE id=? AND (? IS NULL OR fingerprint=?)""",
+            (json.dumps(result, allow_nan=False), track_id, fingerprint, fingerprint),
+        )
 
 
-def rate(pair, mode, score, note):
+def save_preparation_error(track, error):
     with closing(sqlite3.connect(DB)) as con, con:
-        con.execute('INSERT INTO ratings(pair,mode,score,note) VALUES(?,?,?,?)',
-                    (pair, mode, score, note))
-
-
-def save_queue(ids):
-    with closing(sqlite3.connect(DB)) as con, con:
-        con.execute('DELETE FROM queue')
-        con.executemany('INSERT INTO queue VALUES(?,?)',enumerate(ids))
-
-
-def load_queue():
-    with closing(sqlite3.connect(DB)) as con:
-        return [r[0] for r in con.execute('SELECT track_id FROM queue ORDER BY position')]
-
-
-def save_pair(a_id,b_id,settings):
-    with closing(sqlite3.connect(DB)) as con, con:
-        con.execute('INSERT OR REPLACE INTO pair_settings VALUES(?,?,?)',
-                    (a_id,b_id,json.dumps(settings,allow_nan=False)))
-
-
-def load_pair(a_id,b_id):
-    with closing(sqlite3.connect(DB)) as con:
-        row=con.execute('SELECT settings FROM pair_settings WHERE a_id=? AND b_id=?',(a_id,b_id)).fetchone()
-        return json.loads(row[0]) if row else {}
+        con.execute('UPDATE tracks SET preparation_error=? WHERE id=? AND fingerprint=?',
+                    (error, track['id'], track['fingerprint']))

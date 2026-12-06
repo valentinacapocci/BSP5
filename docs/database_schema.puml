@@ -1,0 +1,25 @@
+@startuml
+hide circle
+hide methods
+
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName Arial
+
+skinparam entity {
+    BackgroundColor #FAFAFA
+    BorderColor #666666
+    FontColor #222222
+}
+
+entity "tracks" {
+    id : INTEGER <<PK>>
+    --
+    path : TEXT <<UNIQUE, NOT NULL>>
+    title : TEXT <<NOT NULL>>
+    fingerprint : TEXT <<NOT NULL>>
+    duration : REAL <<NOT NULL>>
+    analysis : TEXT
+    preparation_error : TEXT
+}
+@enduml

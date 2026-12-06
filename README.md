@@ -1,112 +1,48 @@
-# BSP5 — Adaptive Music Transition System
+# BSP5 Adaptive Music Transition System
 
-A clean local Python application for preparing transitions in a chosen song order.
-The project contains **nine application Python files**, one test file, and one
-entry point. Your existing project and music files are not modified.
+BSP5 plays local audio in a user-chosen queue. The built-in Adaptive engine analyses the tracks, plans the handover, and renders a short bridge in the background while the player streams the original track.
 
-## Start on your Windows computer
+## Start on Windows
 
-1. Extract this folder to a new location, for example `C:\BSP5-clean`.
-   Prefer a normal local folder outside OneDrive. Do not merge it into the old project.
-2. Open PowerShell in the extracted folder and run:
+1. Install Python 3.11 and put a full FFmpeg build on PATH. The build needs FFprobe and the Rubber Band audio filter.
+2. From the project directory, run:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\setup.ps1
    ```
 
-   Setup creates a separate Python 3.11 environment. It installs a compatible CPU
-   Torch/TorchAudio pair, the application packages, then checks imports and FFmpeg.
-   It does not change system Python packages or permanently change execution policy.
-   Your existing full FFmpeg installation must include `ffprobe` and `rubberband`.
-3. Double-click `start.bat`, or run:
+3. Double-click `start.bat`, or run `.\.venv\Scripts\python.exe main.py`.
 
-   ```powershell
-   .\.venv\Scripts\python.exe main.py
-   ```
+Setup creates the local Python environment and installs CPU Torch and TorchAudio. An internet connection is needed for installation and the initial Beat This and Demucs checkpoint downloads. With the packages and model weights cached, analysis and rendering run locally.
 
-An internet connection is needed for installation and the first model downloads.
-After the pretrained weights are cached, analysis and rendering work locally.
-No music is uploaded by the application. It does not use streaming services.
-CPU processing takes time; cached tracks skip this work on later runs.
+## Play a queue
 
-## Use it
+Import audio in Library. Search by title or sort the library by title, duration, or import order. Add tracks to the queue and drag them into playing order there. The app references the original files at their existing paths. Repeated entries are allowed. The queue stays in memory for the current session and starts empty at the next launch.
 
-1. **Import audio**: select your own MP3, WAV, FLAC, M4A, OGG, AAC or AIFF files.
-   Files are referenced in place. Keep them at their original locations.
-2. Select songs in **Your music**, then **Add to queue**. Use the arrows to set order.
-   Repeated songs are allowed. The queue is saved between sessions.
-3. Select A in the queue; the next row becomes B.
-4. Click **Prepare selected pair**. First use separates the full songs and detects
-   beats/downbeats. The status panel shows progress. Windows stays responsive.
-5. Use **Hear adaptive**, then **Hear fixed crossfade** to compare. The baseline is
-   a conventional five-second crossfade at the same selected A switch cue; it does
-   not use stem separation, tempo matching or adaptive envelopes.
-6. To refine the result, enter approximate A/B arrival cues as `2:20`, `0:09` or
-   seconds, choose 1/2/4 intro bars and a style, then prepare the pair again.
-   Cues search nearby downbeats; they are not exact cut commands. Decisions and
-   warnings explain the actual chosen times. A field left blank means automatic.
-7. After a successful preview, the pair's settings are saved. **Prepare full queue**
-   honours saved pair settings, renders one continuous WAV, and starts playback.
-   Queue preparation is offline, not live inference during playback.
-8. **Rate this version** stores a 1–5 score plus a note for your evaluation.
+- **Adaptive** starts playing the original immediately. Once both tracks have ready assets, a background job selects cues with the BSP planner and renders the handover using the BSP audio engine. When the bridge and the incoming continuation are buffered in time, the player joins them on the PCM sample clock. If preparation misses the entry or a pair has insufficient musical evidence, the player uses a short overlap only when its local beat and vocal checks pass. Otherwise it advances to the next original at the track boundary.
+- **Crossfade** overlaps adjacent originals for the configured duration.
+- **Off** plays each original through and advances at the track boundary.
 
-For your earlier example, import `ALaise.mp3` and `ToutRecommencer.mp3`, choose that
-order, and try A near `2:20`, B near `0:09`, two bars, Auto. Those settings are an
-adjustable starting point, not hardcoded special treatment for these songs.
+Imported tracks appear in the library as soon as they are catalogued. The library shows **Preparing** while reusable Beat This and HTDemucs assets are queued or being built, and **Ready** after the completed assets have been verified. **Failed** shows the reason on hover. Reimporting the file retries a failure. Unfinished work is queued again on the next launch, and prepared assets are reused. Playback remains available during preparation.
 
-`data/music.db` stores imported tracks, analysis, queue order, pair settings and
-listening scores. `data/cache/` holds decoded audio, stems and analysis. `output/`
-holds pair previews, plan JSON files, and `queue-mix.wav`. These folders are created
-on first use and ignored by Git. Your old database is not required.
+A single background worker handles track preparation and Adaptive pair rendering. The playing track and its next entry get priority. The worker can also render the first ready pair before Play and the next ready pair while a bridge is armed. Now Playing shows when the first or current transition is rendering.
 
-## What the system actually implements
+Seeking invalidates the current handover request. The player can reuse a completed bridge during the session if the source files still match and there is time to buffer it before the entry. After a seek past the entry, the planner can look for a later handover. A cache hit still buffers the bridge WAV and the incoming original at its continuation frame.
 
-| Component | Implementation |
+## Files and caches
+
+When upgrading an older catalogue, BSP5 backs up the database to `data/music.db.pre-migration-*.bak` before removing the obsolete queue, ratings, and pair settings tables.
+
+| Path | Contents |
 |---|---|
-| Pretrained ML | Beat This `final0` predicts beats/downbeats; HTDemucs separates vocals, drums, bass, other. CPU inference; no training. |
-| Structural cues | Multi-second mel/chroma feature changes, smoothed novelty peaks, proximity to predicted downbeats. Candidate section changes, not named verse/chorus recognition. |
-| Vocal timing | Sustained energy regions from the separated vocal stem; brief gaps are merged. A useful activity estimate, not lyric recognition or a dedicated singing detector. |
-| Cue choice | Search outgoing late-song candidates and early incoming candidates; rank structure evidence, vocal activity near the switch, distance to requested cues and energy difference. |
-| Beat blend | Reliable local beat intervals and a required B tempo change within ±12%. B holds the matched tempo through the overlap, then recovers along an eight-second smooth curve. |
-| Stem handover | When grids or tempos do not justify beat blending: retain source tempo, overlap instruments, and exchange drums at the switch over 50 ms. This avoids two unmatched drum grids. |
-| Melody | Separate melodic envelopes. Low local chroma similarity reduces simultaneous melodic material. No automatic pitch shifting or claim of perfect key classification. |
-| Bass | Complementary 240 ms bass exchange around the switch. |
-| Vocals | A fades immediately before B's first retained vocal activity, subject to A's available audio. Review flagged cuts by ear. No arbitrary word recognition. |
-| Intro extension | Repeat a measured vocal-free intro bar only when the requested overlap needs more space and such a bar is available. Tiny seam repair retains bar length. |
-| Level control | Compare local RMS, attenuate the louder material by at most 6 dB, and restore B's source level after the handover. RMS is not perceptual LUFS normalization. |
-| Headroom | Shared working attenuation and a final shared attenuation when needed to keep exported sample peaks below 0.97. Not a true-peak mastering limiter. |
-| Fallback | If reliable grid/cue evidence is absent, use an actual overlapping short crossfade and say why. No silent switch to a different beat detector. |
+| `data/music.db` | Imported track references, analysed metadata, and track preparation failures. |
+| `data/cache/` | Reusable decoded audio, Demucs stems, beat grids, and measured track features. |
+| System temporary directory | Session WAVs for live Adaptive bridges. The player clears its working directory on close. |
+| `output/` | CLI previews and evaluation artifacts. Historical audio is available for listening separately from the playback queue. |
 
-The user chooses the songs. Candidate search chooses transition parameters for
-that pair; it does **not** recommend or reorder songs.
+Playback mode and crossfade duration are stored through Qt settings. See the [database schema](docs/database_schema.svg).
 
-## How the code fits together
-
-| File | Responsibility |
-|---|---|
-| `main.py` | One entry point; GUI or repeatable CLI commands. |
-| `src/gui.py` | Import, queue, cue refinement, preview comparison and ratings. |
-| `src/player.py` | Playback, pause, seeking and output volume using Qt. |
-| `src/database.py` | SQLite catalogue, analysis references, queue and evaluation. |
-| `src/importer.py` | Read metadata, hash files and register originals. |
-| `src/analyzer.py` | Decode, run pretrained models, save/reuse analysis. |
-| `src/structure.py` | Feature changes, energy, vocal activity and tempo reliability. |
-| `src/transition_planner.py` | Candidate ranking, strategies and parameter validation. |
-| `src/audio_engine.py` | Stem envelopes, loop preparation, temporary tempo, previews and queue export. |
-
-The GUI coordinates analysis → planning → rendering in a background worker.
-The player reads the prepared WAV. SQLite connections are explicitly closed so
-Windows can release the database file. Source hashes invalidate changed audio.
-
-Rubber Band runs through your existing FFmpeg full build. It changes tempo without
-intentionally changing pitch. All eight stem channels share the same tempo map.
-Only the opening is processed; after recovery, the original decoded audio resumes.
-The engine reconciles the separation residual with the `other` stem, so restored
-full-level stems reproduce the original mixture. Filter commands are frame-timed:
-this implementation does **not** claim sample-exact beat warping or a professional
-transient-preserving mastering result for every pair.
-
-## Tests and reproducible commands
+## Tests and repeatable evaluation
 
 ```powershell
 .\.venv\Scripts\python.exe main.py doctor
@@ -116,23 +52,20 @@ transient-preserving mastering result for every pair.
 .\.venv\Scripts\python.exe main.py pair 1 2 --a-cue 140 --b-cue 9 --bars 2
 ```
 
-Tests cover cue bounds, unreliable grids, silence, rate limits, intentional overlap,
-intro looping, pitch preservation during recovery, untouched original tails,
-finite audio, sample peaks, full queue ordering, import deduplication and database
-handle closure. See `VALIDATION.md` for the actual results and remaining limits.
-The tests generate synthetic audio in temporary directories; they do not need
-model downloads. The real-audio validation separately runs the actual ML pipeline.
+The `pair` command renders an Adaptive preview and a fixed-crossfade baseline, plus `plan.json`, under `output/pair-<a>-<b>/`. Cue arguments guide the planner towards nearby musical boundaries. They can differ from the automatic cues chosen during live playback.
 
-## Listening evaluation for your report
+The tests cover playback routing, frame-accurate continuation, seek invalidation, queue and preferences, transition rules, audio rendering, import, and database handling. They use synthetic fixtures and do not require downloading model weights.
 
-Use multiple club/pop/rap pairs: similar tempos, different tempos, vocal-heavy
-intros, instrumental intros, compatible and clashing harmony. Keep the chosen
-songs and cues constant between adaptive and fixed-crossfade versions. Randomise
-listening order outside the UI if doing a blind study. Rate continuity, rhythm,
-vocal interference, energy and overall quality on 1–5 scales. Retain negative
-results and notes; passing engineering tests does not establish DJ quality.
-The app records an overall score and free-text note; use that note for the separate
-criteria if collecting them in-app.
+## Architecture and source layout
+
+![BSP5 architecture and audio flow](docs/architecture.svg)
+
+
+- `main.py` launches the GUI and provides the import, list, doctor, and pair commands.
+- `src/gui.py` owns the library, queue, and playback controls. `src/database.py` stores the catalogue. `src/importer.py` probes and fingerprints originals.
+- `src/analyzer.py` decodes tracks, separates stems, and records beat and audio features. `src/structure.py` measures the structure and rhythmic evidence used by the planner.
+- `src/transition_planner.py` selects cues, tempo, and overlap rules. `src/audio_engine.py` applies stem envelopes, Rubber Band tempo processing, and render checks.
+- `src/player.py` manages navigation, background jobs, and handovers. `src/queue_playback.py` assembles Adaptive bridges and maps their playback time to the original tracks. `src/pcm_playback.py` buffers FFmpeg decoder streams and sends stereo PCM to a single Qt audio sink.
 
 ## Research and pretrained models
 
@@ -153,9 +86,4 @@ explicit heuristics, not a reproduction of the papers or Apple's private system.
   phrase choice, loops and deliberate transitions in hip-hop/open-format material.
 - [Rubber Band](https://breakfastquay.com/rubberband/): time stretching via FFmpeg.
 
-Libraries and pretrained weights retain their respective upstream licences. No
-third-party source code, model weights or music files are bundled in the project
-archive. This implementation does not use an LLM to pretend to listen to or certify
-its own renders. DJ quality remains a listening target, not a verified universal
-property. Candidate section detection and vocal leakage are the main remaining
-sources of musical mistakes, and the interface exposes cue refinement for them.
+Libraries and pretrained weights retain their upstream licences. Musical cues and quality checks are signal estimates. Listening evaluation is still needed to judge transition quality.

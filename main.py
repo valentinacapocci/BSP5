@@ -22,8 +22,6 @@ def main():
     pair.add_argument('--style',choices=['auto','blend','handover'],default='auto')
     commands.add_parser('list',help='Show imported songs')
     args = parser.parse_args()
-    from database import initialise,tracks,OUTPUT
-    initialise()
     if args.command == 'doctor':
         import importlib
         import importlib.metadata
@@ -39,9 +37,11 @@ def main():
         from importer import import_audio
         print('Imported IDs:',import_audio(args.paths))
     elif args.command == 'list':
+        from database import tracks
         for track in tracks():
             print(f'{track["id"]}: {track["title"]} ({track["duration"]:.1f}s)')
     elif args.command == 'pair':
+        from database import OUTPUT, tracks
         from analyzer import prepare
         from transition_planner import choose
         from audio_engine import render_pair
