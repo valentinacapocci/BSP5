@@ -22,11 +22,13 @@ entity "tracks" {
     analysis : TEXT
     preparation_error : TEXT
     file_artist : TEXT
+    release_id : INTEGER <<FK>>
+    metadata_edited : INTEGER
+    favorite : INTEGER
 }
 entity track_sources {
     track_id : INTEGER <<PK, FK>>
     youtube_id : TEXT <<UNIQUE>>
-    release_id : INTEGER <<FK>>
     artist_hint : TEXT
 }
 
@@ -36,6 +38,7 @@ entity releases {
     release_date : TEXT
     musicbrainz_id : TEXT <<UNIQUE>>
     cover_path : TEXT
+    local_key : TEXT <<UNIQUE>>
 }
 
 entity artists {
@@ -50,8 +53,21 @@ entity track_artists {
     artist_id : INTEGER <<FK>>
 }
 
+entity playlists {
+    id : INTEGER <<PK>>
+    name : TEXT
+}
+
+entity playlist_items {
+    playlist_id : INTEGER <<PK, FK>>
+    position : INTEGER <<PK>>
+    track_id : INTEGER <<FK>>
+}
+
 tracks ||--o| track_sources
-releases o|--o{ track_sources
+releases o|--o{ tracks
+playlists ||--o{ playlist_items
+tracks ||--o{ playlist_items
 tracks ||--o{ track_artists
 artists ||--o{ track_artists
 @enduml

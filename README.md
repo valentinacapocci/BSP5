@@ -29,6 +29,18 @@ without changing the original order, and turning it off restores that order.
 Drag entries to reorder them with Shuffle off. The queue stays in memory for
 the current session and starts empty at the next launch.
 
+Use **Save queue as playlist** on Queue to save its unshuffled order. On
+**Playlists**, **New playlist** starts empty. **Add songs** shows your full
+library, with a plus for available songs and a check for songs already added.
+Saved queues preserve duplicate entries. Playlists and favorites persist across
+launches.
+
+Use the heart beside a song to favorite it and **Favorites** to filter the
+library. **Song info** in the song's menu shows its artwork, source, estimated
+tempo, and adaptive readiness. Title, artist credits, album or single, and
+release date can be edited. Later imports keep saved corrections, and local
+files can supply album and date tags when present.
+
 - **Adaptive** starts playing the original immediately. Once both tracks have ready assets, a background job selects cues with the BSP planner and renders the handover using the BSP audio engine. When the bridge and the incoming continuation are buffered in time, the player joins them on the PCM sample clock. If preparation misses the entry or a pair has insufficient musical evidence, the player uses a short overlap only when its local beat and vocal checks pass. Otherwise it advances to the next original at the track boundary.
 - **Crossfade** overlaps adjacent originals for the configured duration.
 - **Off** plays each original through and advances at the track boundary.
