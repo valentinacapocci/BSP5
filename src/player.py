@@ -92,6 +92,7 @@ class Player(QObject):
         self.output = Output(self)
         self.active, self.standby, self.bridge_deck, self.continuation = self.decks
         self.queue = []
+        self.repeat_queue = False
         self.current = None
         self.committed = None
         self.mode = "adaptive"
@@ -215,6 +216,8 @@ class Player(QObject):
         for index, candidate in enumerate(self.queue):
             if candidate["entry"] == entry:
                 target = index + step
+                if self.repeat_queue and len(self.queue) > 1:
+                    return self.queue[target % len(self.queue)]
                 return self.queue[target] if 0 <= target < len(self.queue) else None
         return None
 
@@ -608,6 +611,9 @@ class Player(QObject):
 
     def advance(self):
         following = self.neighbour(self.current, 1)
+        if following is None and self.repeat_queue and len(self.queue) == 1:
+            self.play_entry(self.queue[0], reset=False)
+            return
         if self.mode == "adaptive" and following:
             reason = self.no_overlap_reason or "no prepared overlap fit the remaining audio"
             log.info("Playing next original without overlap: %s", reason)

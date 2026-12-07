@@ -17,11 +17,36 @@ Setup creates the local Python environment and installs CPU Torch and TorchAudio
 
 ## Play a queue
 
-Import audio in Library. Search by title or sort the library by title, duration, or import order. Add tracks to the queue and drag them into playing order there. The app references the original files at their existing paths. Repeated entries are allowed. The queue stays in memory for the current session and starts empty at the next launch.
+Click a song title in Library to start from that song in the current search
+and sort order. During playback, clicking a song inserts it after the current
+song and switches to it. The song menu can instead schedule it to play next or
+append it to the queue. When stopped, clicking a queued song in the current
+Library results starts a new queue from those results.
+
+Queue keeps played entries and loops back to the beginning. Its Up next list
+shows the next ten plays, including wraps. Shuffle randomizes playback order
+without changing the original order, and turning it off restores that order.
+Drag entries to reorder them with Shuffle off. The queue stays in memory for
+the current session and starts empty at the next launch.
 
 - **Adaptive** starts playing the original immediately. Once both tracks have ready assets, a background job selects cues with the BSP planner and renders the handover using the BSP audio engine. When the bridge and the incoming continuation are buffered in time, the player joins them on the PCM sample clock. If preparation misses the entry or a pair has insufficient musical evidence, the player uses a short overlap only when its local beat and vocal checks pass. Otherwise it advances to the next original at the track boundary.
 - **Crossfade** overlaps adjacent originals for the configured duration.
 - **Off** plays each original through and advances at the track boundary.
+
+Open **Import** from the sidebar or choose **Import songs** in Library. Use
+**Choose audio files** for local tracks, or paste individual video URLs, one per
+line, and choose **Import YouTube links**. Downloads
+and catalogue lookups happen in the background. BSP5 uses the video title or song
+metadata and duration to look for an unambiguous MusicBrainz recording. When a
+release matches, its cover can be fetched from the Cover Art Archive. An uncertain
+or unavailable match leaves those catalogue details blank while the MP3 stays
+playable. Imported titles omit labels such as “Official Music Video”. Search
+accepts titles, artists, and release names. Click an artist below a song title
+to see that artist’s tracks in the library.
+
+Use links you have permission to download. YouTube extraction may require a
+supported JavaScript runtime such as Deno on PATH. The batch reports individual
+failures and continues with subsequent links.
 
 Imported tracks appear in the library as soon as they are catalogued. The library shows **Preparing** while reusable Beat This and HTDemucs assets are queued or being built, and **Ready** after the completed assets have been verified. **Failed** shows the reason on hover. Reimporting the file retries a failure. Unfinished work is queued again on the next launch, and prepared assets are reused. Playback remains available during preparation.
 
@@ -36,6 +61,7 @@ When upgrading an older catalogue, BSP5 backs up the database to `data/music.db.
 | Path | Contents |
 |---|---|
 | `data/music.db` | Imported track references, analysed metadata, and track preparation failures. |
+| `data/imports/`, `data/covers/` | Imported MP3s and release artwork. |
 | `data/cache/` | Reusable decoded audio, Demucs stems, beat grids, and measured track features. |
 | System temporary directory | Session WAVs for live Adaptive bridges. The player clears its working directory on close. |
 | `output/` | CLI previews and evaluation artifacts. Historical audio is available for listening separately from the playback queue. |

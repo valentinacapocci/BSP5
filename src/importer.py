@@ -18,7 +18,7 @@ def fingerprint(path):
     return h.hexdigest()
 
 
-def import_audio(paths, report=print, imported=lambda _: None):
+def import_audio(paths, report=print, imported=lambda _: None, *, source=None):
     if not shutil.which('ffprobe'):
         raise RuntimeError('FFprobe is missing. Install the full FFmpeg build on PATH.')
     ids = []
@@ -37,7 +37,9 @@ def import_audio(paths, report=print, imported=lambda _: None):
         if not 0 < duration < 24 * 3600:
             raise ValueError('Audio duration must be between zero and 24 hours.')
         tags = {k.lower(): v for k, v in metadata['format'].get('tags', {}).items()}
-        track_id = put_track(path, tags.get('title') or path.stem, fingerprint(path), duration)
+        track_id = put_track(path, (source or {}).get('title') or tags.get('title') or path.stem,
+                             fingerprint(path), duration, source=source,
+                             file_artist=tags.get("artist"))
         ids.append(track_id)
         imported(track_id)
     return ids

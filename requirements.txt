@@ -6,3 +6,4 @@ soundfile==0.13.1
 PySide6==6.10.1
 beat-this==1.1.0
 demucs==4.1.0
+yt-dlp[default]

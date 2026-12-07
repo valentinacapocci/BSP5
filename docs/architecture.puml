@@ -13,7 +13,7 @@ component "Analyser\nanalyzer.py and structure.py" as Analyzer
 component "Transition planner\ntransition_planner.py" as Planner
 component "BSP audio engine\naudio_engine.py" as Engine
 component "Audio import\nimporter.py" as Import
-database "Catalogue\nSQLite tracks table" as Catalog
+database "Catalogue\nSQLite library" as Catalog
 folder "Track asset cache\nDecoded audio, stems, beats, features" as TrackCache
 folder "Session bridge cache\nPlans and rendered WAVs" as BridgeCache
 folder "Original audio files" as Originals

@@ -339,7 +339,7 @@ def finish_analysis(
         (other + bass).mean(axis=1),
         orig_sr=sr,
         target_sr=22050,
-    ) 
+    )
 
     drums_mono = librosa.resample(
         drums.mean(axis=1),
