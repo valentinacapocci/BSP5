@@ -1,0 +1,102 @@
+@startuml
+hide circle
+hide stereotype
+hide methods
+left to right direction
+
+skinparam backgroundColor #F5F6F8
+skinparam shadowing false
+skinparam linetype ortho
+skinparam nodesep 40
+skinparam ranksep 48
+skinparam defaultFontName Arial
+skinparam defaultFontSize 14
+skinparam ArrowColor #8D99A8
+
+<style>
+class {
+  BackgroundColor #FFFFFF
+  LineColor #DCE1E7
+  LineThickness 1
+  FontColor #222C38
+  header {
+    BackgroundColor #355176
+    FontColor #FFFFFF
+    FontStyle bold
+  }
+}
+</style>
+
+entity "releases" as releases {
+  id : INTEGER [PK]
+  --
+  title : TEXT
+  release_date : TEXT
+  musicbrainz_id : TEXT [UQ]
+  cover_path : TEXT
+  local_key : TEXT [UQ]
+}
+
+entity "tracks" as tracks {
+  id : INTEGER [PK]
+  --
+  path : TEXT [UQ]
+  title : TEXT
+  fingerprint : TEXT
+  duration : REAL
+  analysis : TEXT
+  preparation_error : TEXT
+  file_artist : TEXT
+  release_id : INTEGER [FK]
+  metadata_edited : INTEGER
+  favorite : INTEGER
+}
+
+entity "track_sources" as track_sources {
+  track_id : INTEGER [PK, FK]
+  --
+  youtube_id : TEXT [UQ]
+  artist_hint : TEXT
+}
+
+entity "track_artists" as track_artists {
+  track_id : INTEGER [PK, FK]
+  position : INTEGER [PK]
+  --
+  artist_id : INTEGER [FK]
+}
+
+entity "artists" as artists {
+  id : INTEGER [PK]
+  --
+  name : TEXT
+  musicbrainz_id : TEXT [UQ]
+}
+
+entity "playlist_items" as playlist_items {
+  playlist_id : INTEGER [PK, FK]
+  position : INTEGER [PK]
+  --
+  track_id : INTEGER [FK]
+}
+
+entity "playlists" as playlists {
+  id : INTEGER [PK]
+  --
+  name : TEXT
+  cover : BLOB
+}
+
+releases |o--o{ tracks
+tracks ||--o| track_sources
+tracks ||--o{ track_artists
+track_artists }o--|| artists
+tracks ||--o{ playlist_items
+playlist_items }o--|| playlists
+
+legend bottom left
+  PK = primary key   FK = foreign key   UQ = unique
+  Two PK markers in one table form a composite key.
+  Favorites uses tracks.favorite. The playback queue lives in memory.
+endlegend
+@enduml

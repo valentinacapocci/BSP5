@@ -53,8 +53,8 @@ class Preferences(unittest.TestCase):
                 return window
 
             first = open_window()
-            self.assertEqual(first.mode.currentData(), "adaptive")
-            first.mode.setCurrentIndex(first.mode.findData("crossfade"))
+            self.assertTrue(first.mode_buttons["adaptive"].isChecked())
+            first.mode_buttons["crossfade"].click()
             first.fade_duration.setValue(3.5)
             for song_id in (a, a, b):
                 first.add_song(first.library[song_id])
@@ -106,13 +106,13 @@ class Preferences(unittest.TestCase):
             self.assertEqual(set(reopened.prefs.allKeys()), {
                 "transitions/mode", "transitions/crossfade_seconds",
             })
-            self.assertEqual(reopened.mode.currentData(), "crossfade")
+            self.assertTrue(reopened.mode_buttons["crossfade"].isChecked())
             self.assertEqual(reopened.fade_duration.value(), 3.5)
-            reopened.mode.setCurrentIndex(reopened.mode.findData("off"))
+            reopened.mode_buttons["off"].click()
             reopened.close()
 
             last = open_window()
-            self.assertEqual(last.mode.currentData(), "off")
+            self.assertTrue(last.mode_buttons["off"].isChecked())
             self.assertEqual(last.fade_duration.value(), 3.5)
             last.close()
 
@@ -150,6 +150,12 @@ class LibraryInterface(unittest.TestCase):
             artist_buttons = [button.text() for button in row.findChildren(QPushButton)
                               if button.property("artistLink")]
             self.assertEqual(artist_buttons, ["First", "Second"])
+            window.navigation.button(5).click()
+            window.open_playlist(gui.FAVORITES)
+            self.assertFalse(window.playlist_back.isHidden())
+            self.assertFalse(window.playlist_library.isHidden())
+            window.playlist_back.click()
+            self.assertEqual(window.playlist_pages.currentIndex(), 0)
             window.toggle_favorite(window.library[ids[0]])
             window.open_playlist(gui.FAVORITES)
             self.assertEqual(window.playlist_list.count(), 1)
@@ -158,10 +164,17 @@ class LibraryInterface(unittest.TestCase):
             with patch("pcm_playback.Deck.load"), patch("pcm_playback.Deck.play"), \
                     patch.object(window.player, "standby_at_start", return_value=False):
                 window.open_playlist(playlist)
-                window.play_playlist()
+                window.navigation.button(5).click()
+                row = window.playlist_list.itemWidget(window.playlist_list.item(0))
+                next(button for button in row.findChildren(QPushButton)
+                     if button.property("songTitle")).click()
+                self.assertEqual(window.pages.currentIndex(), 5)
+                self.assertEqual(window.player.current["id"], ids[0])
                 window.add_song(window.library[ids[2]])
                 window.add_song(window.library[ids[3]])
                 self.assertEqual([song["id"] for song in window.upcoming_tracks()], [*ids[2:], ids[1]])
+                window.open_playback_source()
+                self.assertEqual(window.pages.currentIndex(), 0)
                 window.open_playback_source()
                 self.assertEqual(window.pages.currentIndex(), 5)
                 self.assertEqual(window.playlist_id, playlist)

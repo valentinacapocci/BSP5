@@ -6,8 +6,8 @@ import sqlite3
 from random import shuffle
 import traceback
 
-from PySide6.QtCore import QBuffer, QIODevice, QProcess, QSettings, QSize, Qt, QThread, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QRect, QRectF, QBuffer, QIODevice, QProcess, QSettings, QSize, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QIcon, QIconEngine, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSlider, QApplication, QButtonGroup, QComboBox,
     QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QInputDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -68,6 +68,71 @@ def transport_icon(name, color):
         painter.drawPath(path)
     painter.end()
     return QIcon(pixmap)
+
+
+class SidebarIcon(QIconEngine):
+    def __init__(self, page):
+        super().__init__()
+        self.page = page
+
+    def clone(self):
+        return SidebarIcon(self.page)
+
+    def pixmap(self, size, mode, state):
+        return self.scaledPixmap(size, mode, state, 1.0)
+
+    def scaledPixmap(self, size, mode, state, scale):
+        image = QPixmap(size * scale)
+        image.fill(Qt.GlobalColor.transparent)
+        image.setDevicePixelRatio(scale)
+        painter = QPainter(image)
+        self.paint(painter, QRect(0, 0, size.width(), size.height()), mode, state)
+        painter.end()
+        return image
+
+    def paint(self, painter, rect, mode, state):
+        painter.save()
+        painter.translate(rect.x(), rect.y())
+        painter.scale(rect.width() / 20, rect.height() / 20)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#6e536a"), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        path = QPainterPath()
+        if self.page == 0:
+            painter.drawEllipse(2, 2, 16, 16)
+            path.moveTo(8, 6)
+            path.lineTo(14, 10)
+            path.lineTo(8, 14)
+            path.closeSubpath()
+        elif self.page == 1:
+            painter.drawRoundedRect(3, 5, 14, 12, 2, 2)
+            painter.drawLine(5, 2, 15, 2)
+            path.moveTo(8, 13)
+            path.lineTo(8, 9)
+            path.lineTo(13, 8)
+            path.lineTo(13, 12)
+            painter.drawEllipse(6, 12, 2, 2)
+            painter.drawEllipse(11, 11, 2, 2)
+        elif self.page == 2:
+            for y in (5, 10, 15):
+                painter.drawLine(7, y, 17, y)
+                painter.drawPoint(3, y)
+        elif self.page == 5:
+            for x in (3, 11):
+                for y in (3, 11):
+                    painter.drawRoundedRect(x, y, 6, 6, 1, 1)
+        elif self.page == 4:
+            painter.drawLine(10, 2, 10, 12)
+            path.moveTo(6, 8)
+            path.lineTo(10, 12)
+            path.lineTo(14, 8)
+            painter.drawLine(3, 16, 17, 16)
+        else:
+            for x, y in ((5, 7), (10, 13), (15, 9)):
+                painter.drawLine(x, 3, x, y - 2)
+                painter.drawLine(x, y + 2, x, 17)
+                painter.drawEllipse(x - 2, y - 2, 4, 4)
+        painter.drawPath(path)
+        painter.restore()
 
 
 class TrackLabel(QLabel):
@@ -240,42 +305,45 @@ class Window(QMainWindow):
     def build_sidebar(self):
         sidebar = QWidget()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(186)
+        sidebar.setFixedWidth(180)
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(16, 21, 16, 20)
-        layout.setSpacing(7)
+        layout.setContentsMargins(13, 25, 13, 20)
+        layout.setSpacing(4)
         brand = QLabel("BSP5")
         brand.setObjectName("brand")
         layout.addWidget(brand)
-        layout.addSpacing(23)
+        layout.addSpacing(19)
         self.navigation = QButtonGroup(self)
         for index, name in ((0, "Now Playing"), (1, "Library"), (2, "Queue"), (5, "Playlists"),
                             (4, "Import"), (3, "Settings")):
             button = QPushButton(name)
             button.setProperty("nav", True)
+            button.setIcon(QIcon(SidebarIcon(index)))
+            button.setIconSize(QSize(20, 20))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setCheckable(True)
             self.navigation.addButton(button, index)
             layout.addWidget(button)
         self.navigation.button(0).setChecked(True)
         self.navigation.idClicked.connect(lambda index: self.pages.setCurrentIndex(index))
         layout.addStretch()
-        label = QLabel("Local music")
-        label.setProperty("secondary", True)
-        layout.addWidget(label)
         return sidebar
 
     def panel(self, title, action=None):
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(28, 18, 28, 18)
+        layout.setContentsMargins(30, 24, 30, 18)
         layout.setSpacing(14)
         header = QHBoxLayout()
         heading = QLabel(title)
+        heading.setTextFormat(Qt.TextFormat.PlainText)
         heading.setProperty("heading", True)
         header.addWidget(heading, 1)
         if action:
             label, function = action
-            header.addWidget(self.button(label, function))
+            button = self.button(label, function)
+            button.setProperty("primaryAction", True)
+            header.addWidget(button)
         layout.addLayout(header)
         return widget, layout
 
@@ -359,6 +427,7 @@ class Window(QMainWindow):
         page, layout = self.panel("Library", ("Import songs", self.show_import))
         controls = QHBoxLayout()
         self.library_search = QLineEdit()
+        self.library_search.setMinimumHeight(34)
         self.library_search.setPlaceholderText("Search song, artist or release")
         self.library_search.setAccessibleName("Search song, artist or release")
         self.library_search.setClearButtonEnabled(True)
@@ -391,14 +460,17 @@ class Window(QMainWindow):
 
     def build_import(self):
         page, layout = self.panel("Import")
-        layout.addStretch()
-        options = QHBoxLayout()
-        options.setSpacing(14)
         local, local_layout = self.import_card("Audio files")
-        local_layout.addWidget(self.label("Choose one or more files from your computer."))
-        self.import_files_button = self.button("Choose audio files", self.import_files)
-        local_layout.addWidget(self.import_files_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        local_layout.addStretch()
+        local_row = QHBoxLayout()
+        description = self.label("Select files from your computer.")
+        description.setProperty("secondary", True)
+        description.setWordWrap(True)
+        local_row.addWidget(description, 1)
+        self.import_files_button = self.button("Choose files…", self.import_files)
+        self.import_files_button.setAccessibleName("Choose audio files")
+        local_row.addWidget(self.import_files_button)
+        local_layout.addLayout(local_row)
+        layout.addWidget(local)
         youtube, youtube_layout = self.import_card("YouTube links")
         self.import_links_input = QPlainTextEdit()
         self.import_links_input.setAccessibleName("YouTube links")
@@ -407,10 +479,9 @@ class Window(QMainWindow):
         self.import_links_input.textChanged.connect(self.update_import_buttons)
         youtube_layout.addWidget(self.import_links_input)
         self.import_links_button = self.button("Import YouTube links", self.import_video_links)
-        youtube_layout.addWidget(self.import_links_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        options.addWidget(local, 1)
-        options.addWidget(youtube, 1)
-        layout.addLayout(options)
+        self.import_links_button.setProperty("primaryAction", True)
+        youtube_layout.addWidget(self.import_links_button, alignment=Qt.AlignmentFlag.AlignRight)
+        layout.addWidget(youtube)
 
         batch, batch_layout = self.import_card("Import progress")
         self.import_progress = QProgressBar()
@@ -430,8 +501,9 @@ class Window(QMainWindow):
     def import_card(self, heading):
         card = QWidget()
         card.setProperty("importCard", True)
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(15, 14, 15, 14)
+        layout.setContentsMargins(19, 17, 19, 17)
         label = self.label(heading)
         label.setProperty("sectionHeading", True)
         layout.addWidget(label)
@@ -453,41 +525,58 @@ class Window(QMainWindow):
         return page
 
     def build_playlists(self):
-        page, layout = self.panel("Playlists", ("New playlist", self.new_playlist))
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
         self.playlist_pages = QStackedWidget()
+        browse, browse_layout = self.panel("Playlists", ("New playlist", self.new_playlist))
         self.playlist_cards = QListWidget()
         self.playlist_cards.setObjectName("playlistCards")
         self.playlist_cards.setViewMode(QListWidget.ViewMode.IconMode)
         self.playlist_cards.setMovement(QListWidget.Movement.Static)
         self.playlist_cards.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.playlist_cards.setIconSize(QSize(110, 110))
-        self.playlist_cards.setGridSize(QSize(154, 151))
+        self.playlist_cards.setIconSize(QSize(150, 150))
+        self.playlist_cards.setGridSize(QSize(174, 193))
         self.playlist_cards.setCursor(Qt.CursorShape.PointingHandCursor)
         self.playlist_cards.setWordWrap(True)
         self.playlist_cards.itemClicked.connect(lambda item: self.open_playlist(item.data(ENTRY)))
         self.playlist_cards.itemActivated.connect(lambda item: self.open_playlist(item.data(ENTRY)))
-        self.playlist_pages.addWidget(self.playlist_cards)
+        browse_layout.addWidget(self.playlist_cards, 1)
+        self.playlist_pages.addWidget(browse)
 
         detail = QWidget()
         detail_layout = QVBoxLayout(detail)
-        detail_layout.setContentsMargins(0, 0, 0, 0)
-        back = self.button("‹ All playlists", lambda: self.refresh_playlists(browse=True))
-        detail_layout.addWidget(back, alignment=Qt.AlignmentFlag.AlignLeft)
-        header = QHBoxLayout()
-        self.playlist_artwork = self.artwork(78)
-        header.addWidget(self.playlist_artwork)
-        summary = QVBoxLayout()
+        detail_layout.setContentsMargins(30, 24, 30, 18)
+        detail_layout.setSpacing(16)
+        title_row = QHBoxLayout()
+        self.playlist_back = self.button("←", lambda: self.refresh_playlists(browse=True))
+        self.playlist_back.setObjectName("playlistBack")
+        self.playlist_back.setFixedSize(38, 38)
+        self.playlist_back.setAccessibleName("All playlists")
+        self.playlist_back.setToolTip("All playlists")
+        title_row.addWidget(self.playlist_back)
         self.playlist_title = self.label()
         self.playlist_title.setProperty("heading", True)
-        summary.addWidget(self.playlist_title)
+        title_row.addWidget(self.playlist_title, 1)
+        detail_layout.addLayout(title_row)
+        header = QHBoxLayout()
+        header.setSpacing(16)
+        self.playlist_artwork = self.artwork(104)
+        header.addWidget(self.playlist_artwork)
+        summary = QVBoxLayout()
+        summary.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        actions = QHBoxLayout()
         self.playlist_message = self.label()
         self.playlist_message.setWordWrap(True)
         summary.addWidget(self.playlist_message)
-        header.addLayout(summary, 1)
+        self.playlist_message.setProperty("secondary", True)
         self.playlist_play = self.button("Play playlist", self.play_playlist)
-        header.addWidget(self.playlist_play)
+        self.playlist_play.setProperty("primaryAction", True)
+        actions.addWidget(self.playlist_play)
         self.playlist_add = self.button("Add songs", self.pick_playlist_songs)
-        header.addWidget(self.playlist_add)
+        actions.addWidget(self.playlist_add)
+        self.playlist_library = self.button("Browse Library", lambda: self.navigation.button(1).click())
+        actions.addWidget(self.playlist_library)
         options = QToolButton()
         options.setText("⋮")
         options.setAccessibleName("Playlist options")
@@ -498,7 +587,10 @@ class Window(QMainWindow):
         self.playlist_remove_action = menu.addAction("Remove selected song", self.remove_playlist_song)
         self.playlist_delete_action = menu.addAction("Delete playlist", self.delete_selected_playlist)
         options.setMenu(menu)
-        header.addWidget(options)
+        actions.addWidget(options)
+        actions.addStretch()
+        summary.addLayout(actions)
+        header.addLayout(summary, 1)
         detail_layout.addLayout(header)
         self.playlist_list = QListWidget()
         self.playlist_list.setObjectName("libraryTracks")
@@ -506,18 +598,37 @@ class Window(QMainWindow):
             lambda item, _: self.playlist_remove_action.setEnabled(item is not None)
         )
         detail_layout.addWidget(self.playlist_list, 1)
+        self.playlist_empty_space = QWidget()
+        self.playlist_empty_space.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        detail_layout.addWidget(self.playlist_empty_space, 1)
         self.playlist_pages.addWidget(detail)
         layout.addWidget(self.playlist_pages, 1)
         return page
 
-    def playlist_picture(self, ident, cover, size):
+    def playlist_picture(self, ident, cover, size, scale):
+        pixel_size = round(size * scale)
         image = QPixmap()
         if cover and image.loadFromData(cover):
-            return image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
-                                Qt.TransformationMode.SmoothTransformation)
-        image = QPixmap(size, size)
-        image.fill(QColor("#e5e2db"))
+            source = image.scaled(pixel_size, pixel_size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                  Qt.TransformationMode.SmoothTransformation)
+        else:
+            source = QPixmap()
+        image = QPixmap(pixel_size, pixel_size)
+        image.setDevicePixelRatio(scale)
+        image.fill(Qt.GlobalColor.transparent)
         painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0, 0, size, size), 12, 12)
+        painter.setClipPath(clip)
+        bounds = QRectF(0, 0, size, size)
+        painter.fillRect(bounds, QColor("#eadde8" if ident == FAVORITES else "#e6e2d9"))
+        if not source.isNull():
+            source.setDevicePixelRatio(scale)
+            width, height = source.deviceIndependentSize().toTuple()
+            painter.drawPixmap(round((size - width) / 2), round((size - height) / 2), source)
+            painter.end()
+            return image
         painter.setPen(QColor("#817e74"))
         font = painter.font()
         font.setPixelSize(size // 3)
@@ -526,14 +637,14 @@ class Window(QMainWindow):
             painter.translate(size / 2, size / 2)
             painter.scale(size / 3, size / 3)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#817e74"))
+            painter.setBrush(QColor("#674363"))
             heart = QPainterPath()
             heart.moveTo(0, -0.22)
             heart.cubicTo(-0.45, -0.72, -0.91, -0.02, 0, 0.53)
             heart.cubicTo(0.91, -0.02, 0.45, -0.72, 0, -0.22)
             painter.drawPath(heart)
         else:
-            painter.drawText(image.rect(), Qt.AlignmentFlag.AlignCenter, "♪")
+            painter.drawText(bounds, Qt.AlignmentFlag.AlignCenter, "♪")
         painter.end()
         return image
 
@@ -543,7 +654,11 @@ class Window(QMainWindow):
                                for ident, name, cover in database.list_playlists()})
         self.playlist_cards.clear()
         for ident, (name, cover) in self.playlists.items():
-            item = QListWidgetItem(QIcon(self.playlist_picture(ident, cover, 110)), name)
+            icon = QIcon()
+            for scale in {1.0, self.playlist_cards.devicePixelRatioF(), 2.0}:
+                icon.addPixmap(self.playlist_picture(ident, cover, 150, scale))
+            item = QListWidgetItem(icon, name)
+            item.setToolTip(name)
             item.setData(ENTRY, ident)
             self.playlist_cards.addItem(item)
         if browse or self.playlist_id not in self.playlists:
@@ -570,7 +685,9 @@ class Window(QMainWindow):
             return
         name, cover = self.playlists[ident]
         self.playlist_title.setText(name)
-        self.playlist_artwork.setPixmap(self.playlist_picture(ident, cover, 78))
+        self.playlist_artwork.setPixmap(self.playlist_picture(
+            ident, cover, 104, self.playlist_artwork.devicePixelRatioF()
+        ))
         songs = self.playlist_tracks()
         count = len(songs)
         message = f"{count} song" + ("" if count == 1 else "s")
@@ -580,6 +697,7 @@ class Window(QMainWindow):
         self.playlist_message.setText(message)
         self.playlist_play.setVisible(bool(count))
         self.playlist_add.setVisible(ident != FAVORITES)
+        self.playlist_library.setVisible(ident == FAVORITES and not count)
         self.playlist_remove_action.setVisible(ident != FAVORITES)
         self.playlist_delete_action.setVisible(ident != FAVORITES)
         self.playlist_remove_action.setEnabled(False)
@@ -588,6 +706,7 @@ class Window(QMainWindow):
             self.add_song_row(self.playlist_list, position, song,
                               lambda position=position: self.play_playlist(position))
         self.playlist_list.setVisible(bool(count))
+        self.playlist_empty_space.setVisible(not count)
         self.playlist_pages.setCurrentIndex(1)
 
     def new_playlist(self):
@@ -613,7 +732,6 @@ class Window(QMainWindow):
             self.playback_source = self.playlist_id
             first = self.replace_queue([song for _, song in songs], index)
             self.player.play_entry(first)
-            self.navigation.button(0).click()
 
     def remove_playlist_song(self):
         item = self.playlist_list.currentItem()
@@ -659,13 +777,26 @@ class Window(QMainWindow):
         title.setProperty("heading", True)
         layout.addWidget(title)
         form = QFormLayout()
-        self.mode = MenuCombo()
+        mode_picker = QWidget()
+        mode_picker.setObjectName("transitionMode")
+        mode_picker.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        mode_picker.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        mode_layout = QHBoxLayout(mode_picker)
+        mode_layout.setContentsMargins(3, 3, 3, 3)
+        mode_layout.setSpacing(2)
+        self.transition_modes = QButtonGroup(mode_picker)
+        self.mode_buttons = {}
         for label, value in (("Adaptive", "adaptive"), ("Crossfade", "crossfade"), ("Off", "off")):
-            self.mode.addItem(label, value)
-        self.mode.setCurrentIndex(max(0, self.mode.findData(
-            self.prefs.value("transitions/mode", "adaptive")
-        )))
-        form.addRow("Mode", self.mode)
+            button = QPushButton(label)
+            button.setProperty("transitionChoice", True)
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.transition_modes.addButton(button)
+            self.mode_buttons[value] = button
+            mode_layout.addWidget(button)
+        saved = self.prefs.value("transitions/mode", "adaptive")
+        self.mode_buttons.get(saved, self.mode_buttons["adaptive"]).setChecked(True)
+        form.addRow("Mode", mode_picker)
         self.fade_duration = QDoubleSpinBox()
         self.fade_duration.setRange(0.5, 30)
         self.fade_duration.setDecimals(1)
@@ -674,14 +805,15 @@ class Window(QMainWindow):
         self.fade_duration.setValue(self.prefs.value("transitions/crossfade_seconds", 5, type=float))
         form.addRow("Crossfade duration", self.fade_duration)
         self.fade_label = form.labelForField(self.fade_duration)
-        self.mode.currentIndexChanged.connect(lambda _: self.apply_settings())
+        self.transition_modes.buttonClicked.connect(lambda _: self.apply_settings())
         self.fade_duration.valueChanged.connect(lambda _: self.apply_settings())
         layout.addLayout(form)
         layout.addStretch()
         return page
 
     def apply_settings(self, persist=True):
-        mode, duration = self.mode.currentData(), self.fade_duration.value()
+        mode = next(value for value, button in self.mode_buttons.items() if button.isChecked())
+        duration = self.fade_duration.value()
         if persist:
             self.prefs.setValue("transitions/mode", mode)
             self.prefs.setValue("transitions/crossfade_seconds", duration)
@@ -697,6 +829,7 @@ class Window(QMainWindow):
         outer.setContentsMargins(22, 8, 22, 9)
         outer.setSpacing(14)
         item = QWidget()
+        item.setObjectName("transportTrack")
         item.setMinimumWidth(180)
         item.setMaximumWidth(270)
         item_layout = QHBoxLayout(item)
@@ -864,8 +997,9 @@ class Window(QMainWindow):
         item.setData(ENTRY, ident)
         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsDropEnabled)
         row = QWidget()
+        row.setProperty("songRow", True)
         layout = QHBoxLayout(row)
-        layout.setContentsMargins(12, 4, 10, 4)
+        layout.setContentsMargins(10, 6, 10, 6)
         layout.setSpacing(10)
         details = QWidget()
         detail_layout = QVBoxLayout(details)
@@ -1349,69 +1483,87 @@ class Window(QMainWindow):
 
 
 STYLE = """
-    QWidget { background:#f5f3ee; color:#252523; font-family:'Segoe UI'; font-size:14px; }
-    #sidebar, #sidebar QLabel { background:#e9e6df; }
-    #brand { font-size:22px; font-weight:700; padding-left:6px; }
-    QLabel[heading="true"] { font-size:23px; font-weight:650; }
-    QLabel[secondary="true"], #artist, #transitionStatus { color:#66645e; }
-    #trackTitle { font-size:39px; font-weight:600; }
+    QWidget { background:#f5f3ee; color:#282722; font-family:'Segoe UI'; font-size:14px; }
+    #sidebar { background:#e9e6df; border-right:1px solid #ddd9d0; }
+    #brand { background:transparent; font-size:25px; font-weight:700; padding-left:9px; }
+    QLabel[heading="true"] { font-size:31px; font-weight:700; }
+    QLabel[secondary="true"], #artist, #transitionStatus { color:#6b685e; }
+    #trackTitle { font-size:39px; font-weight:700; }
     #artist { font-size:16px; }
-    QPushButton[artistLink="true"] { color:#66645e; padding:0; border:0; }
-    QPushButton[artistLink="true"]:hover, QPushButton#artist:hover { text-decoration:underline; }
-    QLabel:focus { outline:1px solid #9a968d; }
-    #artwork { background:#e5e2db; color:#817e74; font-size:23px; }
-    #upNext { border-top:1px solid #dedbd4; }
-    #transport { border-top:1px solid #d7d3cc; }
-    QPushButton, QToolButton {
-        background:transparent; border:1px solid transparent; border-radius:5px; padding:6px 11px;
+    #artwork { background:#e5e2db; color:#817e74; font-size:23px; border-radius:10px; }
+    #upNext { border-top:1px solid #e3ded4; }
+    #transport { background:#eeebe4; border-top:1px solid #ded9cf; }
+    #transport QLabel, #transport QSlider, #transportTrack { background:transparent; }
+    #transport #artwork { background:#e5e2db; }
+    QLineEdit, QPlainTextEdit {
+        background:#fbf9f5; border:1px solid #dedad0; border-radius:9px; padding:6px 10px;
+        selection-background-color:#eadde8; selection-color:#4b3149;
     }
-    QPushButton:hover, QToolButton:hover { background:#e5e2db; }
-    QPushButton:focus, QToolButton:focus { border:1px solid #9a968d; }
+    QLineEdit:focus, QPlainTextEdit:focus { border-color:#a4789e; }
+    QPushButton, QToolButton {
+        background:transparent; border:1px solid transparent; border-radius:8px; padding:6px 11px;
+    }
+    QPushButton:hover, QToolButton:hover { background:#e9e5db; }
+    QPushButton:focus, QToolButton:focus, QComboBox:focus { border:1px solid #a4789e; }
+    QPushButton[artistLink="true"] { color:#6b685e; padding:0; border:0; }
+    QPushButton[artistLink="true"]:hover, QPushButton#artist:hover { text-decoration:underline; }
     QPushButton[songTitle="true"] { text-align:left; padding:0 3px; font-weight:600; }
-    QPushButton[songTitle="true"]:focus { border-color:transparent; color:#385b56; }
+    QPushButton[songTitle="true"]:focus { color:#633f5f; }
     QPushButton[songTitle="true"]:hover { background:transparent; text-decoration:underline; }
+    QWidget[songRow="true"], QWidget[songRow="true"] QWidget { background:transparent; }
     QPushButton[libraryAction="true"], QToolButton[libraryAction="true"] { padding:0; font-size:17px; }
-    QPushButton[libraryAction="true"]:disabled, QToolButton[libraryAction="true"]:disabled { color:#8a8882; }
     QPushButton[actionButton="true"], QToolButton[actionButton="true"] {
-        background:#ebe8e0; border:1px solid #d5d0c5; border-radius:7px; padding:7px 12px;
-        font-weight:600;
+        background:#eae6dd; padding:7px 12px; font-weight:600;
     }
     QPushButton[actionButton="true"]:hover, QToolButton[actionButton="true"]:hover {
-        background:#e2ded3; border-color:#a6a091;
+        background:#e1dccf;
     }
-    QPushButton[actionButton="true"]:checked { background:#dbe7db; border-color:#7c9a82; color:#294e35; }
-    QPushButton[actionButton="true"]:disabled { background:#efede7; border-color:#e4e0d7; color:#827f75; }
-    QPushButton[nav="true"] { text-align:left; padding:8px 11px; }
-    QPushButton[nav="true"]:checked { background:#dbd8d0; font-weight:600; }
+    QPushButton[primaryAction="true"] { background:#eadde8; color:#593b55; }
+    QPushButton[primaryAction="true"]:hover { background:#e0cddd; }
+    QPushButton[actionButton="true"]:checked { background:#eadde8; color:#593b55; }
+    QPushButton[actionButton="true"]:disabled { background:#efede7; color:#827f75; }
+    QPushButton[nav="true"] { text-align:left; padding:8px 10px; }
+    QPushButton[nav="true"]:checked { background:#eadde8; color:#593b55; font-weight:600; }
     QPushButton[transportButton="true"] { padding:0; border-radius:21px; }
-    QPushButton[transportButton="true"]:disabled { background:#e9e7e1; }
-    QPushButton[transportButton="true"]:checked { background:#dbe7db; border:1px solid #7c9a82; }
-    QPushButton#play { background:#282827; color:#f8f7f3; }
-    QPushButton#play:hover { background:#41413f; }
-    QPushButton#play:disabled { background:#a29f99; }
+    QPushButton[transportButton="true"]:checked { background:#eadde8; border-color:#b89ab3; }
+    QPushButton[transportButton="true"]:disabled { color:#98958b; }
+    #transport QPushButton#play { background:#674363; color:#f8f7f3; }
+    #transport QPushButton#play:hover { background:#785274; }
+    #transport QPushButton#play:disabled { background:#a5a298; }
+    #transitionMode { background:#ebe6de; border-radius:9px; }
+    QPushButton[transitionChoice="true"] { padding:5px 13px; border-radius:7px; }
+    QPushButton[transitionChoice="true"]:hover { background:#f3eef1; }
+    QPushButton[transitionChoice="true"]:checked { background:#674363; color:#fff9fc; font-weight:600; }
     QToolButton::menu-indicator { image:none; }
-    QListWidget { border:1px solid #dfdcd4; border-radius:5px; }
-    QListWidget::item { padding:8px; border-bottom:1px solid #e9e6e0; }
-    QListWidget::item:hover { background:#eeebe5; }
+    QListWidget { border:0; background:#faf8f3; border-radius:10px; }
+    QListWidget::item { padding:8px; border-bottom:1px solid #eae6de; }
+    QListWidget::item:hover { background:#eeebe3; }
     QListWidget#libraryTracks::item { padding:0; }
-    QListWidget::item:selected { background:#dedad1; color:#242321; }
-    QComboBox, QDoubleSpinBox { padding:6px 9px; border:1px solid #d5d0c5; border-radius:7px; }
-    QComboBox { padding-right:29px; min-width:105px; background:#ebe8e0; }
-    QComboBox:hover { background:#e2ded3; border-color:#a6a091; }
+    QListWidget::item:selected { background:#eadde8; color:#593b55; }
+    QComboBox, QDoubleSpinBox { padding:6px 9px; border:1px solid transparent; border-radius:8px; }
+    QComboBox { padding-right:29px; min-width:105px; background:#eae6dd; }
+    QComboBox:hover { background:#e1dccf; }
     QComboBox::drop-down { border:0; width:27px; }
     QComboBox::down-arrow { image:none; }
-    QComboBox QAbstractItemView { background:#f7f5f0; selection-background-color:#dedad1; color:#252523; }
-    #playlistCards { border:0; }
-    #playlistCards::item { background:#eeebe4; border:1px solid #ddd8cb; border-radius:8px; }
-    #playlistCards::item:hover, #playlistCards::item:selected { background:#e3dfd4; border-color:#aaa492; }
-    QWidget[importCard="true"] { border:1px solid #ded9ce; border-radius:9px; }
-    QLabel[sectionHeading="true"] { font-size:17px; font-weight:650; }
-    QPlainTextEdit { background:#faf9f5; border:1px solid #d6d1c5; border-radius:6px; padding:5px; }
-    QProgressBar { border:1px solid #d5d0c5; border-radius:6px; text-align:center; min-height:24px; }
-    QProgressBar::chunk { background:#adc5ae; border-radius:5px; }
-    QSlider::groove:horizontal { background:#dbd7cf; height:4px; border-radius:2px; }
-    QSlider::sub-page:horizontal { background:#77746e; border-radius:2px; }
-    QSlider::handle:horizontal { background:#57554f; width:10px; margin:-3px 0; border-radius:5px; }
+    QMenu, QComboBox QAbstractItemView { background:#fbf9f5; padding:4px; border:1px solid #dedad0; }
+    QMenu::item { padding:6px 22px 6px 13px; border-radius:5px; }
+    QMenu::item:selected, QComboBox QAbstractItemView::item:selected {
+        background:#eadde8; color:#593b55;
+    }
+    #playlistBack { padding:0; font-size:22px; }
+    #playlistCards { background:transparent; }
+    #playlistCards::item { border:1px solid transparent; border-radius:12px; padding:6px; }
+    #playlistCards::item:hover, #playlistCards::item:selected {
+        background:#ece3eb; border-color:#e2d2df; color:#593b55;
+    }
+    QWidget[importCard="true"] { background:#faf8f3; border:1px solid #e7e2d8; border-radius:14px; }
+    QWidget[importCard="true"] QLabel { background:transparent; }
+    QLabel[sectionHeading="true"] { font-size:18px; font-weight:700; }
+    QProgressBar { border:0; border-radius:6px; background:#eeebe4; text-align:center; min-height:24px; }
+    QProgressBar::chunk { background:#d7bbd2; border-radius:6px; }
+    QSlider::groove:horizontal { background:#dcd8ce; height:4px; border-radius:2px; }
+    QSlider::sub-page:horizontal { background:#9a7595; border-radius:2px; }
+    QSlider::handle:horizontal { background:#785274; width:10px; margin:-3px 0; border-radius:5px; }
 """
 
 
