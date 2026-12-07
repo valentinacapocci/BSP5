@@ -7,11 +7,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import sleep
-from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, urlsplit
 
 import database
 from importer import import_audio
+from music_metadata import online_metadata, video_song_details
 
 log = logging.getLogger(__name__)
 
@@ -34,84 +34,6 @@ def video_id(link):
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
         raise ValueError("Use an individual YouTube video link.")
     return candidate
-
-
-def fetch(url, limit):
-    request = Request(url, headers={"User-Agent": "BSP5/1.0 (https://github.com/valentinacapocci/BSP5)"})
-    with urlopen(request, timeout=8) as response:
-        payload = response.read(limit + 1)
-    if len(payload) > limit:
-        raise ValueError("Metadata response exceeded the size limit.")
-    return payload
-
-
-def normalise(value):
-    return " ".join(re.findall(r"\w+", value.casefold()))
-
-
-def video_song_details(info):
-    title = info.get("track") or info.get("title") or ""
-    suffix = r"\s*[\[(](?:official\s+)?(?:(?:music|lyric)\s+)?(?:video|audio|lyrics?|visuali[sz]er)[\])]\s*$"
-    previous = None
-    while title != previous:
-        previous = title
-        title = re.sub(suffix, "", title, flags=re.IGNORECASE).strip()
-    artist = info.get("artist")
-    if not info.get("track"):
-        parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
-        if len(parts) == 2 and all(parts):
-            artist = artist or parts[0]
-            title = parts[1]
-    return title, artist
-
-
-def recording_metadata(info, cover_folder):
-    title, artist = video_song_details(info)
-    if not (title and artist):
-        return {}
-    if not info.get("duration"):
-        return {}
-    escape = lambda value: re.sub(r'([\\"])', r'\\\1', value)
-    query = f'recording:"{escape(title)}" AND artist:"{escape(artist)}"'
-    params = urlencode({"query": query, "fmt": "json", "limit": 15})
-    response = json.loads(fetch(f"https://musicbrainz.org/ws/2/recording?{params}", 1_000_000))
-    matches = [
-        item for item in response.get("recordings", [])
-        if normalise(item["title"]) == normalise(title)
-        and abs((item.get("length") or 0) / 1000 - info["duration"]) <= 5
-        and any(normalise(credit["name"]) == normalise(artist)
-                for credit in item.get("artist-credit", []))
-    ]
-    if len(matches) != 1:
-        return {}
-    recording, = matches
-    metadata = {
-        "title": recording["title"],
-        "artists": [{"id": credit["artist"]["id"], "name": credit["artist"]["name"]}
-                    for credit in recording["artist-credit"]],
-    }
-    releases = [release for release in recording.get("releases", [])
-                if release.get("date") and release.get("status", "").casefold() == "official"]
-    if info.get("album"):
-        releases = [release for release in releases
-                    if normalise(release["title"]) == normalise(info["album"])]
-    if not releases:
-        return metadata
-    release = min(releases, key=lambda item: (item["date"], item["id"]))
-    cover_folder.mkdir(parents=True, exist_ok=True)
-    cover = cover_folder / f'{release["id"]}.jpg'
-    if not cover.exists():
-        try:
-            image = fetch(f'https://coverartarchive.org/release/{release["id"]}/front-250', 2_000_000)
-            if image.startswith((b"\xff\xd8", b"\x89PNG\r\n\x1a\n")):
-                with TemporaryDirectory(dir=cover_folder) as temporary:
-                    staged = Path(temporary) / cover.name
-                    staged.write_bytes(image)
-                    staged.replace(cover)
-        except (OSError, ValueError):
-            log.debug("Cover lookup failed for %s", release["id"], exc_info=True)
-    metadata["release"] = dict(release, cover_path=str(cover) if cover.exists() else None)
-    return metadata
 
 
 def import_links(links, report, imported, cancelled):
@@ -143,12 +65,12 @@ def import_links(links, report, imported, cancelled):
                     raise RuntimeError(detail.splitlines()[-1] if detail else "Audio download failed.")
                 info = json.loads((stage / "audio.info.json").read_text(encoding="utf-8"))
                 title, artist = video_song_details(info)
-                source = {"youtube_id": key, "artist_hint": artist}
-                try:
-                    source.update(recording_metadata(info, database.DATA / "covers"))
-                except (OSError, ValueError, KeyError, TypeError):
-                    log.debug("Recording lookup failed for %s", key, exc_info=True)
-                source.setdefault("title", title or key)
+                source = {"youtube_id": key, "artist_hint": artist, "title": title or key}
+                report(f"Looking up song details for {title or key}…")
+                source.update(online_metadata(
+                    title, artist, info.get("album"), info.get("duration"),
+                    database.DATA / "covers", video=True,
+                ))
                 destination = folder / f"{key}.mp3"
                 if not destination.exists():
                     (stage / "audio.mp3").replace(destination)

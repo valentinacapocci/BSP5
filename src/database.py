@@ -59,7 +59,7 @@ LINK_SCHEMA = (
         PRIMARY KEY (track_id, position)
     )""",
     """CREATE TABLE IF NOT EXISTS playlists (
-        id INTEGER PRIMARY KEY, name TEXT NOT NULL
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL, cover BLOB
     )""",
     """CREATE TABLE IF NOT EXISTS playlist_items (
         playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
@@ -95,11 +95,14 @@ def initialise():
     # SQLite requires enforcement to be off while replacing referenced tables.
     # Run foreign_key_check before committing any schema changes.
     with closing(sqlite3.connect(DB)) as con, con:
-        if con.execute("PRAGMA user_version").fetchone()[0] >= 1 and not obsolete_tables(con):
+        if con.execute("PRAGMA user_version").fetchone()[0] >= 2 and not obsolete_tables(con):
             return
         con.execute("BEGIN IMMEDIATE")
         migrate(con)
         if con.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            if "cover" not in columns(con, "playlists"):
+                con.execute("ALTER TABLE playlists ADD COLUMN cover BLOB")
+            con.execute("PRAGMA user_version=2")
             return
 
         con.execute("""
@@ -140,7 +143,9 @@ def initialise():
         con.execute("CREATE INDEX IF NOT EXISTS playlist_tracks ON playlist_items(track_id)")
         if con.execute("PRAGMA foreign_key_check").fetchone():
             raise sqlite3.IntegrityError("Catalogue contains an invalid relationship.")
-        con.execute("PRAGMA user_version=1")
+        if "cover" not in columns(con, "playlists"):
+            con.execute("ALTER TABLE playlists ADD COLUMN cover BLOB")
+        con.execute("PRAGMA user_version=2")
 
 
 def tracks():
@@ -179,7 +184,7 @@ def put_track(path, title, fingerprint, duration, *, source=None, file_artist=No
                 preparation_error=NULL, fingerprint=excluded.fingerprint
             RETURNING id, metadata_edited
         """, (str(path), title, fingerprint, duration, file_artist)).fetchone()
-        if source is not None:
+        if source and source.get("youtube_id"):
             con.execute("""
                 INSERT INTO track_sources(track_id,youtube_id,artist_hint) VALUES(?,?,?)
                 ON CONFLICT(track_id) DO UPDATE SET youtube_id=excluded.youtube_id,
@@ -188,10 +193,20 @@ def put_track(path, title, fingerprint, duration, *, source=None, file_artist=No
         if not edited:
             metadata = source or {}
             release = metadata.get("release") or file_release
+            if release and release.get("cover_path") and not release.get("id"):
+                previous = con.execute("""
+                    SELECT releases.title, release_date, musicbrainz_id
+                    FROM tracks JOIN releases ON releases.id=tracks.release_id
+                    WHERE tracks.id=?
+                """, (track_id,)).fetchone()
+                if previous and previous[0].casefold() == release["title"].casefold():
+                    release = dict(release, title=previous[0], date=previous[1], id=previous[2])
+                elif file_release and file_release["title"].casefold() == release["title"].casefold():
+                    release = dict(release, date=file_release.get("date"))
             if release:
                 release_id = store_release(con, release)
                 con.execute("UPDATE tracks SET release_id=? WHERE id=?", (release_id, track_id))
-            artists = metadata.get("artists") or ([{"name": file_artist}] if file_artist and not source else [])
+            artists = metadata.get("artists") or ([{"name": file_artist}] if file_artist and not metadata.get("youtube_id") else [])
             if artists:
                 store_credits(con, track_id, artists)
         return track_id
@@ -211,9 +226,11 @@ def store_release(con, release):
     artist = release.get("artist")
     key = json.dumps([title.casefold(), date or "", artist.casefold()]) if artist else None
     return con.execute("""
-        INSERT INTO releases(title,release_date,local_key) VALUES(?,?,?)
-        ON CONFLICT(local_key) DO UPDATE SET title=releases.title RETURNING id
-    """, (title, date, key)).fetchone()[0]
+        INSERT INTO releases(title,release_date,local_key,cover_path) VALUES(?,?,?,?)
+        ON CONFLICT(local_key) DO UPDATE SET
+          cover_path=COALESCE(excluded.cover_path,releases.cover_path)
+        RETURNING id
+    """, (title, date, key, release.get("cover_path"))).fetchone()[0]
 
 
 def store_credits(con, track_id, artists):
@@ -275,9 +292,19 @@ def set_favorite(track_id, favorite):
         con.execute("UPDATE tracks SET favorite=? WHERE id=?", (int(favorite), track_id))
 
 
+def delete_track(track_id):
+    with closing(connect()) as con, con:
+        con.execute("DELETE FROM tracks WHERE id=?", (track_id,))
+
+
+def set_playlist_cover(playlist_id, cover):
+    with closing(connect()) as con, con:
+        con.execute("UPDATE playlists SET cover=? WHERE id=?", (cover, playlist_id))
+
+
 def list_playlists():
     with closing(connect()) as con:
-        return con.execute("SELECT id,name FROM playlists ORDER BY name COLLATE NOCASE,id").fetchall()
+        return con.execute("SELECT id,name,cover FROM playlists ORDER BY name COLLATE NOCASE,id").fetchall()
 
 
 def create_playlist(name, track_ids=()):

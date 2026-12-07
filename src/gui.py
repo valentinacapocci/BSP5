@@ -6,23 +6,24 @@ import sqlite3
 from random import shuffle
 import traceback
 
-from PySide6.QtCore import QProcess, QSettings, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QProcess, QSettings, QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSlider, QApplication, QButtonGroup, QComboBox,
     QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QInputDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSlider,
+    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSlider,
     QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 import database
 from database import tracks
 from importer import import_audio
-from link_import import import_links, video_song_details
+from link_import import import_links, video_id, video_song_details
 from library_dialogs import PlaylistPicker, SongInfoDialog, cover_command, cover_pixmap
 from player import Player, track_key
 
 log = logging.getLogger(__name__)
+FAVORITES = 0
 ENTRY = Qt.ItemDataRole.UserRole
 
 
@@ -41,6 +42,15 @@ def transport_icon(name, color):
     if name == "pause":
         painter.drawRoundedRect(7, 5, 3, 14, 1, 1)
         painter.drawRoundedRect(14, 5, 3, 14, 1, 1)
+    elif name == "shuffle":
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for start, finish in ((7, 17), (17, 7)):
+            path = QPainterPath()
+            path.moveTo(3, start)
+            path.cubicTo(10, start, 13, finish, 20, finish)
+            painter.drawPath(path)
+            painter.drawLine(17, finish - 3, 20, finish)
+            painter.drawLine(17, finish + 3, 20, finish)
     else:
         path = QPainterPath()
         if name == "previous":
@@ -86,6 +96,41 @@ class TrackLabel(QLabel):
         self.update_text()
 
 
+class LinkedTrackLabel(TrackLabel):
+    activated = Signal()
+
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def update_text(self):
+        if self.objectName() != "artwork":
+            super().update_text()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.activated.emit()
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.activated.emit()
+        else:
+            super().keyPressEvent(event)
+
+
+class MenuCombo(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#514f48"), 1.6))
+        x, y = self.width() - 15, self.height() // 2
+        painter.drawLine(x - 4, y - 2, x, y + 2)
+        painter.drawLine(x, y + 2, x + 4, y - 2)
+
+
 class ArtworkFrame(QWidget):
     """Allocate space in the layout while keeping the artwork square."""
 
@@ -124,7 +169,7 @@ class ImportJob(QThread):
                 message = import_links(self.paths, self.progress.emit, self.imported.emit,
                                        self.isInterruptionRequested)
             else:
-                ids = import_audio(self.paths, log.debug, self.imported.emit)
+                ids = import_audio(self.paths, self.progress.emit, self.imported.emit)
                 message = f"Imported {len(ids)} track(s)."
         except Exception:
             log.debug(traceback.format_exc())
@@ -154,8 +199,10 @@ class Window(QMainWindow):
         self.library_artist = None
         self.entries = {}
         self.entry_number = 0
-        self.active_entry = None
-        self.upcoming_key = None
+        self.queue_order = []
+        self.queue_view_key = None
+        self.playback_source = None
+        self.playlist_id = None
         self.display_key = None
         self.drag_entry = None
         self.import_job = None
@@ -183,6 +230,7 @@ class Window(QMainWindow):
         body.addWidget(self.pages, 1)
         main.addWidget(self.build_transport())
         self.player.changed.connect(self.refresh_playback)
+        self.player.queue_wrapped.connect(self.finish_queue_cycle)
         self.player.preparation_finished.connect(self.finish_close)
         self.player.track_preparation_changed.connect(self.refresh_track_status)
         self.refresh_library()
@@ -237,10 +285,11 @@ class Window(QMainWindow):
     def build_now_playing(self):
         page, layout = self.panel("Now Playing", ("Queue", self.show_queue))
         layout.addStretch(1)
-        self.cover = self.artwork(112)
+        self.cover = self.artwork(112, linked=True)
         artwork = ArtworkFrame(self.cover, self.paint_covers)
         layout.addWidget(artwork, 8, alignment=Qt.AlignmentFlag.AlignHCenter)
-        self.title = TrackLabel("Nothing playing")
+        self.title = LinkedTrackLabel("Nothing playing")
+        self.title.activated.connect(self.open_playback_source)
         self.title.setObjectName("trackTitle")
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.title)
@@ -315,12 +364,12 @@ class Window(QMainWindow):
         self.library_search.setClearButtonEnabled(True)
         self.library_search.textChanged.connect(self.library_search_changed)
         controls.addWidget(self.library_search, 1)
-        self.library_sort = QComboBox()
+        self.library_sort = MenuCombo()
         self.library_sort.setAccessibleName("Sort library")
         for label, order in (
             ("Import order", "import"),
-            ("Title A?Z", "title"),
-            ("Title Z?A", "reverse_title"),
+            ("Title A–Z", "title"),
+            ("Title Z–A", "reverse_title"),
             ("Shortest first", "duration"),
             ("Longest first", "reverse_duration"),
         ):
@@ -342,148 +391,267 @@ class Window(QMainWindow):
 
     def build_import(self):
         page, layout = self.panel("Import")
-        layout.addWidget(self.label("Audio files"))
+        layout.addStretch()
+        options = QHBoxLayout()
+        options.setSpacing(14)
+        local, local_layout = self.import_card("Audio files")
+        local_layout.addWidget(self.label("Choose one or more files from your computer."))
         self.import_files_button = self.button("Choose audio files", self.import_files)
-        layout.addWidget(self.import_files_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(self.label("YouTube links"))
+        local_layout.addWidget(self.import_files_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        local_layout.addStretch()
+        youtube, youtube_layout = self.import_card("YouTube links")
         self.import_links_input = QPlainTextEdit()
         self.import_links_input.setAccessibleName("YouTube links")
-        self.import_links_input.setPlaceholderText("Paste one YouTube video link per line")
+        self.import_links_input.setPlaceholderText("Paste one video link per line")
+        self.import_links_input.setFixedHeight(95)
         self.import_links_input.textChanged.connect(self.update_import_buttons)
-        layout.addWidget(self.import_links_input, 1)
+        youtube_layout.addWidget(self.import_links_input)
         self.import_links_button = self.button("Import YouTube links", self.import_video_links)
-        layout.addWidget(self.import_links_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        self.import_status = QPlainTextEdit()
-        self.import_status.setReadOnly(True)
+        youtube_layout.addWidget(self.import_links_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        options.addWidget(local, 1)
+        options.addWidget(youtube, 1)
+        layout.addLayout(options)
+
+        batch, batch_layout = self.import_card("Import progress")
+        self.import_progress = QProgressBar()
+        self.import_progress.setAccessibleName("Songs imported")
+        batch_layout.addWidget(self.import_progress)
+        self.import_status = self.label()
+        self.import_status.setWordWrap(True)
         self.import_status.setAccessibleName("Import status")
-        self.import_status.hide()
-        layout.addWidget(self.import_status, 1)
+        batch_layout.addWidget(self.import_status)
+        batch.hide()
+        self.import_batch = batch
+        layout.addWidget(batch)
+        layout.addStretch()
         self.update_import_buttons()
         return page
+
+    def import_card(self, heading):
+        card = QWidget()
+        card.setProperty("importCard", True)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(15, 14, 15, 14)
+        label = self.label(heading)
+        label.setProperty("sectionHeading", True)
+        layout.addWidget(label)
+        return card, layout
 
     def build_queue(self):
         page, layout = self.panel("Queue", ("Remove selected", self.remove_selected))
         self.queue_list = QueueList()
+        self.queue_list.setObjectName("libraryTracks")
         self.queue_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.queue_list.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.queue_list.setDragDropOverwriteMode(False)
         self.queue_list.setDropIndicatorShown(True)
-        self.queue_list.reordered.connect(self.update_queue)
-        self.queue_list.itemClicked.connect(self.play_queue_item_if_idle)
-        self.queue_list.itemDoubleClicked.connect(self.play_queue_item)
-        self.shuffle_button = self.button("Shuffle", self.toggle_shuffle)
-        self.shuffle_button.setCheckable(True)
-        controls = QHBoxLayout()
-        controls.addWidget(self.shuffle_button)
-        controls.addWidget(self.button("Save queue as playlist", self.save_queue_playlist))
-        controls.addStretch()
-        layout.addLayout(controls)
-        layout.addWidget(self.queue_list, 3)
-        layout.addWidget(self.label("Up next"))
-        self.upcoming_list = QListWidget()
-        self.upcoming_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        layout.addWidget(self.upcoming_list, 2)
+        self.queue_list.reordered.connect(self.reorder_upcoming)
+        self.queue_list.itemActivated.connect(lambda item: self.play_queue_entry(item.data(ENTRY)))
+        layout.addWidget(self.queue_list, 1)
         self.queue_message = self.label()
         layout.addWidget(self.queue_message)
         return page
 
     def build_playlists(self):
         page, layout = self.panel("Playlists", ("New playlist", self.new_playlist))
-        self.playlist_choice = QComboBox()
-        self.playlist_choice.setAccessibleName("Playlist")
-        self.playlist_choice.currentIndexChanged.connect(self.show_playlist)
-        layout.addWidget(self.playlist_choice)
-        actions = QHBoxLayout()
-        self.playlist_actions = [
-            self.button("Add songs", self.pick_playlist_songs),
-            self.button("Play playlist", self.play_playlist),
-            self.button("Remove selected song", self.remove_playlist_song),
-            self.button("Delete playlist", self.delete_selected_playlist),
-        ]
-        for button in self.playlist_actions:
-            actions.addWidget(button)
-        actions.addStretch()
-        layout.addLayout(actions)
-        self.playlist_list = QListWidget()
-        layout.addWidget(self.playlist_list, 1)
+        self.playlist_pages = QStackedWidget()
+        self.playlist_cards = QListWidget()
+        self.playlist_cards.setObjectName("playlistCards")
+        self.playlist_cards.setViewMode(QListWidget.ViewMode.IconMode)
+        self.playlist_cards.setMovement(QListWidget.Movement.Static)
+        self.playlist_cards.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.playlist_cards.setIconSize(QSize(110, 110))
+        self.playlist_cards.setGridSize(QSize(154, 151))
+        self.playlist_cards.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.playlist_cards.setWordWrap(True)
+        self.playlist_cards.itemClicked.connect(lambda item: self.open_playlist(item.data(ENTRY)))
+        self.playlist_cards.itemActivated.connect(lambda item: self.open_playlist(item.data(ENTRY)))
+        self.playlist_pages.addWidget(self.playlist_cards)
+
+        detail = QWidget()
+        detail_layout = QVBoxLayout(detail)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        back = self.button("‹ All playlists", lambda: self.refresh_playlists(browse=True))
+        detail_layout.addWidget(back, alignment=Qt.AlignmentFlag.AlignLeft)
+        header = QHBoxLayout()
+        self.playlist_artwork = self.artwork(78)
+        header.addWidget(self.playlist_artwork)
+        summary = QVBoxLayout()
+        self.playlist_title = self.label()
+        self.playlist_title.setProperty("heading", True)
+        summary.addWidget(self.playlist_title)
         self.playlist_message = self.label()
-        layout.addWidget(self.playlist_message)
+        self.playlist_message.setWordWrap(True)
+        summary.addWidget(self.playlist_message)
+        header.addLayout(summary, 1)
+        self.playlist_play = self.button("Play playlist", self.play_playlist)
+        header.addWidget(self.playlist_play)
+        self.playlist_add = self.button("Add songs", self.pick_playlist_songs)
+        header.addWidget(self.playlist_add)
+        options = QToolButton()
+        options.setText("⋮")
+        options.setAccessibleName("Playlist options")
+        options.setProperty("actionButton", True)
+        options.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(options)
+        menu.addAction("Change cover…", self.change_playlist_cover)
+        self.playlist_remove_action = menu.addAction("Remove selected song", self.remove_playlist_song)
+        self.playlist_delete_action = menu.addAction("Delete playlist", self.delete_selected_playlist)
+        options.setMenu(menu)
+        header.addWidget(options)
+        detail_layout.addLayout(header)
+        self.playlist_list = QListWidget()
+        self.playlist_list.setObjectName("libraryTracks")
+        self.playlist_list.currentItemChanged.connect(
+            lambda item, _: self.playlist_remove_action.setEnabled(item is not None)
+        )
+        detail_layout.addWidget(self.playlist_list, 1)
+        self.playlist_pages.addWidget(detail)
+        layout.addWidget(self.playlist_pages, 1)
         return page
 
-    def refresh_playlists(self, playlist_id=None):
-        playlist_id = playlist_id if playlist_id is not None else self.playlist_choice.currentData()
-        self.playlist_choice.blockSignals(True)
-        self.playlist_choice.clear()
-        for ident, name in database.list_playlists():
-            self.playlist_choice.addItem(name, ident)
-        self.playlist_choice.setCurrentIndex(max(0, self.playlist_choice.findData(playlist_id)))
-        self.playlist_choice.blockSignals(False)
-        self.show_playlist()
+    def playlist_picture(self, ident, cover, size):
+        image = QPixmap()
+        if cover and image.loadFromData(cover):
+            return image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation)
+        image = QPixmap(size, size)
+        image.fill(QColor("#e5e2db"))
+        painter = QPainter(image)
+        painter.setPen(QColor("#817e74"))
+        font = painter.font()
+        font.setPixelSize(size // 3)
+        painter.setFont(font)
+        if ident == FAVORITES:
+            painter.translate(size / 2, size / 2)
+            painter.scale(size / 3, size / 3)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#817e74"))
+            heart = QPainterPath()
+            heart.moveTo(0, -0.22)
+            heart.cubicTo(-0.45, -0.72, -0.91, -0.02, 0, 0.53)
+            heart.cubicTo(0.91, -0.02, 0.45, -0.72, 0, -0.22)
+            painter.drawPath(heart)
+        else:
+            painter.drawText(image.rect(), Qt.AlignmentFlag.AlignCenter, "♪")
+        painter.end()
+        return image
+
+    def refresh_playlists(self, *, browse=False):
+        self.playlists = {FAVORITES: ("Favorites", self.prefs.value("playlists/favorites_cover"))}
+        self.playlists.update({ident: (name, cover)
+                               for ident, name, cover in database.list_playlists()})
+        self.playlist_cards.clear()
+        for ident, (name, cover) in self.playlists.items():
+            item = QListWidgetItem(QIcon(self.playlist_picture(ident, cover, 110)), name)
+            item.setData(ENTRY, ident)
+            self.playlist_cards.addItem(item)
+        if browse or self.playlist_id not in self.playlists:
+            self.playlist_id = None
+            self.playlist_pages.setCurrentIndex(0)
+        else:
+            self.show_playlist()
+
+    def open_playlist(self, ident):
+        if ident in self.playlists:
+            self.playlist_id = ident
+            self.show_playlist()
+
+    def playlist_tracks(self):
+        if self.playlist_id == FAVORITES:
+            return [(song["id"], song) for song in self.library.values() if song["favorite"]]
+        return [(position, self.library[ident])
+                for position, ident in database.playlist_items(self.playlist_id)
+                if ident in self.library]
 
     def show_playlist(self):
-        ident = self.playlist_choice.currentData()
-        self.playlist_list.clear()
-        self.playlist_message.clear()
-        for button in self.playlist_actions:
-            button.setEnabled(ident is not None)
-        if ident is not None:
-            for position, track_id in database.playlist_items(ident):
-                track = self.library.get(track_id)
-                if track:
-                    item = QListWidgetItem(track["title"])
-                    item.setData(ENTRY, position)
-                    self.playlist_list.addItem(item)
-            if self.playlist_list.count() == 0:
-                self.playlist_message.setText("This playlist is empty. Choose Add songs to fill it.")
-        else:
-            self.playlist_message.setText("Create a playlist to get started.")
+        ident = self.playlist_id
+        if ident is None:
+            return
+        name, cover = self.playlists[ident]
+        self.playlist_title.setText(name)
+        self.playlist_artwork.setPixmap(self.playlist_picture(ident, cover, 78))
+        songs = self.playlist_tracks()
+        count = len(songs)
+        message = f"{count} song" + ("" if count == 1 else "s")
+        if not count:
+            message = ("Favorite songs in Library to see them here." if ident == FAVORITES
+                       else "Add songs from your Library.")
+        self.playlist_message.setText(message)
+        self.playlist_play.setVisible(bool(count))
+        self.playlist_add.setVisible(ident != FAVORITES)
+        self.playlist_remove_action.setVisible(ident != FAVORITES)
+        self.playlist_delete_action.setVisible(ident != FAVORITES)
+        self.playlist_remove_action.setEnabled(False)
+        self.clear_song_rows(self.playlist_list)
+        for position, song in songs:
+            self.add_song_row(self.playlist_list, position, song,
+                              lambda position=position: self.play_playlist(position))
+        self.playlist_list.setVisible(bool(count))
+        self.playlist_pages.setCurrentIndex(1)
 
     def new_playlist(self):
-        self.name_playlist(())
-
-    def save_queue_playlist(self):
-        track_ids = [entry["id"] for entry in self.queue_entries()]
-        if track_ids:
-            self.name_playlist(track_ids)
-        else:
-            self.queue_message.setText("Add a song to the queue first.")
-
-    def name_playlist(self, track_ids):
         name, accepted = QInputDialog.getText(self, "New playlist", "Playlist name")
         if not accepted:
             return
         try:
-            ident = database.create_playlist(name, track_ids)
+            self.playlist_id = database.create_playlist(name)
         except (ValueError, sqlite3.Error) as error:
             QMessageBox.warning(self, "Could not save playlist", str(error))
             return
-        self.refresh_playlists(ident)
-        self.navigation.button(5).click()
+        self.refresh_playlists()
 
     def pick_playlist_songs(self):
-        dialog = PlaylistPicker(self.playlist_choice.currentData(), self.library.values(), self)
-        dialog.exec()
-        self.show_playlist()
+        if self.playlist_id not in (None, FAVORITES):
+            PlaylistPicker(self.playlist_id, self.library.values(), self).exec()
+            self.show_playlist()
 
-    def play_playlist(self):
-        track_ids = [track_id for _, track_id in database.playlist_items(self.playlist_choice.currentData())]
-        songs = [self.library[track_id] for track_id in track_ids if track_id in self.library]
-        if not songs:
-            return
-        first = self.replace_queue(songs, songs[0]["id"])
-        self.player.play_entry(first)
-        self.navigation.button(0).click()
+    def play_playlist(self, position=None):
+        songs = self.playlist_tracks()
+        if songs:
+            index = next((index for index, (key, _) in enumerate(songs) if key == position), 0)
+            self.playback_source = self.playlist_id
+            first = self.replace_queue([song for _, song in songs], index)
+            self.player.play_entry(first)
+            self.navigation.button(0).click()
 
     def remove_playlist_song(self):
         item = self.playlist_list.currentItem()
-        if item:
-            database.remove_playlist_item(self.playlist_choice.currentData(), item.data(ENTRY))
+        if item and self.playlist_id not in (None, FAVORITES):
+            database.remove_playlist_item(self.playlist_id, item.data(ENTRY))
             self.show_playlist()
 
+    def change_playlist_cover(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose playlist cover", "",
+                                             "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if not path:
+            return
+        image = QPixmap(path)
+        if image.isNull():
+            QMessageBox.warning(self, "Could not open cover", "Choose a readable image file.")
+            return
+        data = QBuffer()
+        data.open(QIODevice.OpenModeFlag.WriteOnly)
+        image = image.scaled(512, 512, Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        if not image.save(data, "PNG"):
+            QMessageBox.warning(self, "Could not save cover", "BSP5 could not save this image.")
+            return
+        if self.playlist_id == FAVORITES:
+            self.prefs.setValue("playlists/favorites_cover", data.data())
+            self.prefs.sync()
+        else:
+            database.set_playlist_cover(self.playlist_id, bytes(data.data()))
+        self.refresh_playlists()
+
     def delete_selected_playlist(self):
-        if QMessageBox.question(self, "Delete playlist", "Delete this saved playlist?") == QMessageBox.StandardButton.Yes:
-            database.delete_playlist(self.playlist_choice.currentData())
-            self.refresh_playlists()
+        if self.playlist_id not in (None, FAVORITES) and QMessageBox.question(
+            self, "Delete playlist", "Delete this saved playlist?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes:
+            database.delete_playlist(self.playlist_id)
+            self.refresh_playlists(browse=True)
 
     def build_settings(self):
         page, layout = self.panel("Settings")
@@ -491,7 +659,7 @@ class Window(QMainWindow):
         title.setProperty("heading", True)
         layout.addWidget(title)
         form = QFormLayout()
-        self.mode = QComboBox()
+        self.mode = MenuCombo()
         for label, value in (("Adaptive", "adaptive"), ("Crossfade", "crossfade"), ("Off", "off")):
             self.mode.addItem(label, value)
         self.mode.setCurrentIndex(max(0, self.mode.findData(
@@ -533,9 +701,10 @@ class Window(QMainWindow):
         item.setMaximumWidth(270)
         item_layout = QHBoxLayout(item)
         item_layout.setContentsMargins(0, 0, 0, 0)
-        self.bar_cover = self.artwork(42)
+        self.bar_cover = self.artwork(42, linked=True)
         item_layout.addWidget(self.bar_cover)
-        self.bar_title = TrackLabel("Nothing playing")
+        self.bar_title = LinkedTrackLabel("Nothing playing")
+        self.bar_title.activated.connect(self.open_playback_source)
         item_layout.addWidget(self.bar_title, 1)
         outer.addWidget(item, 1)
 
@@ -547,7 +716,12 @@ class Window(QMainWindow):
         self.previous_button = self.icon_button("Previous", "previous", lambda: self.player.skip(-1))
         self.play_button = self.icon_button("Play", "play", self.toggle_play, primary=True)
         self.next_button = self.icon_button("Next", "next", lambda: self.player.skip(1))
-        for button in (self.previous_button, self.play_button, self.next_button):
+        self.shuffle_button = self.icon_button("Shuffle", "shuffle", self.toggle_shuffle)
+        self.shuffle_button.setCheckable(True)
+        self.shuffle_button.toggled.connect(lambda checked: self.shuffle_button.setToolTip(
+            "Shuffle on" if checked else "Shuffle off"
+        ))
+        for button in (self.shuffle_button, self.previous_button, self.play_button, self.next_button):
             controls.addWidget(button)
         controls.addStretch()
         centre.addLayout(controls)
@@ -589,9 +763,12 @@ class Window(QMainWindow):
             label.setObjectName(name)
         return label
 
-    def artwork(self, size):
-        label = QLabel()
+    def artwork(self, size, linked=False):
+        label = LinkedTrackLabel() if linked else QLabel()
+        if linked:
+            label.activated.connect(self.open_playback_source)
         label.setObjectName("artwork")
+        label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         label.setFixedSize(size, size)
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         label.setAccessibleName("Cover artwork")
@@ -601,6 +778,8 @@ class Window(QMainWindow):
     @staticmethod
     def button(text, action):
         button = QPushButton(text)
+        button.setProperty("actionButton", True)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.clicked.connect(action)
         return button
 
@@ -636,19 +815,22 @@ class Window(QMainWindow):
         for entry in self.entries.values():
             current = self.library.get(entry["id"])
             if current and current["fingerprint"] == entry["fingerprint"]:
-                for key in ("title", "artist", "artist_names", "cover_path", "metadata_edited"):
+                for key in ("title", "artist", "artist_names", "cover_path", "metadata_edited",
+                            "release_title", "release_date", "favorite"):
                     entry[key] = current[key]
-        self.active_entry = None
+        self.queue_view_key = None
         self.refresh_playback()
         self.show_library_tracks()
         self.refresh_playlists()
 
     def refresh_track_status(self, key):
-        label = self.preparation_labels.get(key)
-        if label is not None:
-            status, detail = self.player.track_status(self.player.catalogue[key])
-            label.setText(status)
-            label.setToolTip(detail)
+        track = self.player.catalogue.get(key)
+        if track:
+            status, detail = self.player.track_status(track)
+            for view in self.preparation_labels.values():
+                for label in view.get(key, ()):
+                    label.setText(status)
+                    label.setToolTip(detail)
 
     def visible_tracks(self):
         if self.library_artist is None:
@@ -667,87 +849,139 @@ class Window(QMainWindow):
 
         return songs
 
+    def clear_song_rows(self, view):
+        self.preparation_labels[view] = {}
+        view.clear()
+
     def show_library_tracks(self):
-        songs = self.visible_tracks()
-        self.preparation_labels.clear()
-        self.library_list.clear()
-        for song in songs:
-            item = QListWidgetItem()
-            item.setData(ENTRY, song["id"])
-            row = QWidget()
-            layout = QHBoxLayout(row)
-            layout.setContentsMargins(12, 4, 10, 4)
-            layout.setSpacing(10)
-            details = QWidget()
-            detail_layout = QVBoxLayout(details)
-            detail_layout.setContentsMargins(0, 0, 0, 0)
-            detail_layout.setSpacing(2)
-            title_button = QPushButton(song["title"])
-            title_button.setProperty("songTitle", True)
-            title_button.setCursor(Qt.CursorShape.PointingHandCursor)
-            title_button.setToolTip(song["title"])
-            title_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            title_button.setMinimumHeight(title_button.fontMetrics().height() + 6)
-            title_button.clicked.connect(lambda checked=False, track=song: self.play_library_track(track))
-            detail_layout.addWidget(title_button)
-            byline = QHBoxLayout()
-            byline.setSpacing(5)
-            for name in song.get("artist_names", []):
-                artist = QPushButton(name)
-                artist.setProperty("artistLink", True)
-                artist.setMinimumHeight(artist.fontMetrics().height() + 4)
-                artist.setCursor(Qt.CursorShape.PointingHandCursor)
-                artist.clicked.connect(lambda checked=False, name=name: self.open_artist(name))
-                byline.addWidget(artist)
-            release = " · ".join(detail for detail in (
-                song.get("release_title"), (song.get("release_date") or "")[:4]
-            ) if detail)
-            if release:
-                label = TrackLabel(release)
-                label.setProperty("secondary", True)
-                byline.addWidget(label, 1)
-            else:
-                byline.addStretch()
-            if song.get("artist_names") or release:
-                detail_layout.addLayout(byline)
-            layout.addWidget(details, 1)
-            key = track_key(song)
-            status = self.label()
-            status.setProperty("secondary", True)
-            self.preparation_labels[key] = status
-            self.refresh_track_status(key)
-            status.setMinimumWidth(status.fontMetrics().horizontalAdvance("Preparing") + 4)
-            status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            layout.addWidget(status)
-            duration = QLabel(clock(round(song["duration"] * 1000)))
-            duration.setMinimumWidth(duration.fontMetrics().horizontalAdvance("000:00") + 4)
-            duration.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            layout.addWidget(duration)
-            favorite = self.button("♥" if song["favorite"] else "♡",
-                                   lambda checked=False, track=song: self.toggle_favorite(track))
-            favorite.setAccessibleName(f'{"Unfavorite" if song["favorite"] else "Favorite"} {song["title"]}')
-            favorite.setProperty("libraryAction", True)
-            favorite.setFixedSize(32, 32)
-            layout.addWidget(favorite, 0, Qt.AlignmentFlag.AlignVCenter)
-            menu_button = QToolButton()
-            menu_button.setProperty("libraryAction", True)
-            menu_button.setFixedSize(32, 32)
-            menu_button.setText("\u22ee")
-            menu_button.setAccessibleName(f"Actions for {song['title']}")
-            menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-            menu = QMenu(menu_button)
-            info = menu.addAction("Song info")
-            info.triggered.connect(lambda checked=False, track=song: self.show_song_info(track))
-            add = menu.addAction("Add to end of queue")
-            add.triggered.connect(lambda checked=False, track=song: self.add_song(track))
-            play_next = menu.addAction("Play next")
-            play_next.triggered.connect(lambda checked=False, track=song: self.add_song(track, next_up=True))
-            menu_button.setMenu(menu)
-            layout.addWidget(menu_button, 0, Qt.AlignmentFlag.AlignVCenter)
-            row.ensurePolished()
-            item.setSizeHint(layout.sizeHint())
-            self.library_list.addItem(item)
-            self.library_list.setItemWidget(item, row)
+        self.clear_song_rows(self.library_list)
+        for song in self.visible_tracks():
+            self.add_song_row(self.library_list, song["id"], song,
+                              lambda song=song: self.play_library_track(song), actions=True)
+
+    def add_song_row(self, view, ident, song, play, *, actions=False):
+        item = QListWidgetItem()
+        item.setData(ENTRY, ident)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsDropEnabled)
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(12, 4, 10, 4)
+        layout.setSpacing(10)
+        details = QWidget()
+        detail_layout = QVBoxLayout(details)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setSpacing(2)
+        title_button = QPushButton(song["title"])
+        title_button.setProperty("songTitle", True)
+        title_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        title_button.setToolTip(song["title"])
+        title_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        title_button.setMinimumHeight(title_button.fontMetrics().height() + 6)
+        title_button.clicked.connect(lambda: play())
+        detail_layout.addWidget(title_button)
+        byline = QHBoxLayout()
+        byline.setSpacing(0)
+        byline.setContentsMargins(3, 0, 0, 0)
+        names = song.get("artist_names", [])
+        for index, name in enumerate(names):
+            artist = QPushButton(name)
+            artist.setProperty("artistLink", True)
+            artist.setMinimumHeight(artist.fontMetrics().height() + 4)
+            artist.setCursor(Qt.CursorShape.PointingHandCursor)
+            artist.clicked.connect(lambda checked=False, name=name: self.open_artist(name))
+            byline.addWidget(artist)
+            if index < len(names) - 1:
+                byline.addWidget(self.label(", "))
+        release = " · ".join(detail for detail in (
+            song.get("release_title"), (song.get("release_date") or "")[:4]
+        ) if detail)
+        if release:
+            label = TrackLabel(release)
+            label.setProperty("secondary", True)
+            if names:
+                byline.addWidget(self.label(" · "))
+            byline.addWidget(label, 1)
+        else:
+            byline.addStretch()
+        if song.get("artist_names") or release:
+            detail_layout.addLayout(byline)
+        layout.addWidget(details, 1)
+        key = track_key(song)
+        status = self.label()
+        status.setProperty("secondary", True)
+        self.preparation_labels[view].setdefault(key, []).append(status)
+        state, detail = self.player.track_status(song)
+        status.setText(state)
+        status.setToolTip(detail)
+        status.setMinimumWidth(status.fontMetrics().horizontalAdvance("Preparing") + 4)
+        status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(status)
+        duration = QLabel(clock(round(song["duration"] * 1000)))
+        duration.setMinimumWidth(duration.fontMetrics().horizontalAdvance("000:00") + 4)
+        duration.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(duration)
+        if actions:
+            self.add_library_actions(layout, song)
+        row.ensurePolished()
+        item.setSizeHint(layout.sizeHint())
+        view.addItem(item)
+        view.setItemWidget(item, row)
+
+    def add_library_actions(self, layout, song):
+        favorite = self.button("♥" if song["favorite"] else "♡",
+                               lambda: self.toggle_favorite(song))
+        favorite.setProperty("actionButton", False)
+        favorite.setAccessibleName(f'{"Unfavorite" if song["favorite"] else "Favorite"} {song["title"]}')
+        favorite.setProperty("libraryAction", True)
+        favorite.setFixedSize(32, 32)
+        layout.addWidget(favorite, 0, Qt.AlignmentFlag.AlignVCenter)
+        menu_button = QToolButton()
+        menu_button.setProperty("libraryAction", True)
+        menu_button.setFixedSize(32, 32)
+        menu_button.setText("⋮")
+        menu_button.setAccessibleName(f"Actions for {song['title']}")
+        menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(menu_button)
+        menu.addAction("Song info", lambda: self.show_song_info(song))
+        menu.addAction("Add to queue", lambda: self.add_song(song))
+        menu.addAction("Play next", lambda: self.add_song(song, next_up=True))
+        menu.addSeparator()
+        menu.addAction("Delete from Library…", lambda: self.delete_library_track(song))
+        menu_button.setMenu(menu)
+        layout.addWidget(menu_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def delete_library_track(self, song):
+        if QMessageBox.question(
+            self, "Delete song", f"Delete “{song['title']}” from Library and its playlists?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            database.delete_track(song["id"])
+        except sqlite3.Error as error:
+            QMessageBox.warning(self, "Could not delete song", str(error))
+            return
+        removed = {key for key, entry in self.entries.items() if entry["id"] == song["id"]}
+        playing = self.player.wants_play
+        current = self.player.current
+        committed = self.player.committed
+        replacement = None
+        if current and current["id"] == song["id"]:
+            order = self.player.queue
+            start = next((index + 1 for index, entry in enumerate(order) if entry is current), 0)
+            replacement = next((entry for entry in order[start:] + order[:start]
+                                if entry["entry"] not in removed), None)
+            self.player.clear_playback()
+        elif self.player.ident(committed) in removed:
+            self.player.play_entry(current, position=self.player.active.position, autoplay=playing)
+        for key in removed:
+            del self.entries[key]
+        self.queue_order = [key for key in self.queue_order if key not in removed]
+        self.update_queue()
+        if replacement:
+            self.player.play_entry(replacement, autoplay=playing)
+        self.refresh_library()
 
     def show_song_info(self, track):
         latest = dict(track, analysis=database.track_analysis(track["id"]))
@@ -760,6 +994,7 @@ class Window(QMainWindow):
         database.set_favorite(track["id"], not track["favorite"])
         track["favorite"] = not track["favorite"]
         self.show_library_tracks()
+        self.refresh_playlists()
 
     def import_files(self):
         if self.import_job:
@@ -783,18 +1018,34 @@ class Window(QMainWindow):
         self.import_links_button.setEnabled(idle and bool(self.import_links_input.toPlainText().strip()))
 
     def start_import(self, paths, *, links=False):
-        self.import_status.show()
-        self.import_status.setPlainText("Importing audio…")
+        if links:
+            unique = {}
+            for path in paths:
+                try:
+                    key = video_id(path)
+                except ValueError:
+                    key = path
+                unique.setdefault(key, path)
+            paths = list(unique.values())
+        self.import_batch.show()
+        self.import_progress.setRange(0, len(paths))
+        self.import_progress.setValue(0)
+        self.import_progress.setFormat("%v of %m songs imported")
+        self.import_status.setText("Importing audio…")
         self.import_job = ImportJob(paths, self, links=links)
-        self.import_job.imported.connect(self.refresh_library)
+        self.import_job.imported.connect(self.song_imported)
         self.import_job.completed.connect(self.import_done)
-        self.import_job.progress.connect(self.import_status.setPlainText)
+        self.import_job.progress.connect(self.import_status.setText)
         self.import_job.finished.connect(self.import_finished)
         self.update_import_buttons()
         self.import_job.start()
 
+    def song_imported(self, track_id):
+        self.import_progress.setValue(self.import_progress.value() + 1)
+        self.refresh_library(track_id)
+
     def import_done(self, message):
-        self.import_status.setPlainText(message)
+        self.import_status.setText(message)
 
     def import_finished(self):
         self.import_job.deleteLater()
@@ -802,141 +1053,183 @@ class Window(QMainWindow):
         self.update_import_buttons()
         self.finish_close()
 
-    def append_entry(self, track, row=None):
+    def new_queue_entry(self, track, *, queued_once=False):
         self.entry_number += 1
-        entry = dict(track, entry=self.entry_number)
+        entry = dict(track, entry=self.entry_number, queued_once=queued_once,
+                     source=None if queued_once else self.playback_source)
         self.entries[self.entry_number] = entry
-        item = QListWidgetItem(track["title"])
-        item.setData(ENTRY, self.entry_number)
-        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsDropEnabled)
-        if row is None:
-            self.queue_list.addItem(item)
-        else:
-            self.queue_list.insertItem(row, item)
         return entry
 
+    def insert_queued_entry(self, entry, order, anchor, *, next_up=False):
+        if anchor not in order:
+            order.append(entry)
+            return
+        index = order.index(anchor) + 1
+        if not next_up:
+            while index < len(order) and self.entries[order[index]]["queued_once"]:
+                index += 1
+        order.insert(index, entry)
+
     def add_song(self, track, *, next_up=False):
+        entry = self.new_queue_entry(track, queued_once=True)
         anchor = self.player.ident(self.player.committed or self.player.displayed)
-        entry = self.append_entry(track, self.row_after(anchor) if next_up else None)
-        self.update_queue(play_next=entry if next_up else None)
-        message = f"Up next: {track['title']}" if next_up else f"Added {track['title']} to the end of the queue."
+        self.insert_queued_entry(entry["entry"], self.queue_order, anchor, next_up=next_up)
+        order = [song["entry"] for song in self.player.queue]
+        self.insert_queued_entry(entry["entry"], order, anchor, next_up=next_up)
+        self.update_queue(order=order)
+        message = f"Up next: {track['title']}" if next_up else f"Queued {track['title']}."
         self.library_message.setText(message)
+        return entry
 
-    def row_after(self, entry):
-        for row in range(self.queue_list.count()):
-            if self.queue_list.item(row).data(ENTRY) == entry:
-                return row + 1
-        return 0
-
-    def start_library_queue(self, track):
-        songs = self.visible_tracks()
-        if not any(song["id"] == track["id"] for song in songs):
-            return False
-        self.player.play_entry(self.replace_queue(songs, track["id"]))
-        return True
-
-    def replace_queue(self, songs, selected_id):
-        self.queue_list.clear()
+    def replace_queue(self, songs, selected_index):
         self.entries.clear()
-        selected = None
-        for song in songs:
-            entry = self.append_entry(song)
-            if selected is None and song["id"] == selected_id:
-                selected = entry
-        self.update_queue(reshuffle=True, anchor=selected)
+        order = [self.new_queue_entry(song) for song in songs]
+        self.queue_order = [entry["entry"] for entry in order]
+        selected = order[selected_index]
+        self.update_queue(reshuffle=True, anchor=selected["entry"])
         return selected
 
     def play_library_track(self, track):
-        if not self.player.current or self.player.finished:
-            self.start_library_queue(track)
+        if self.player.current and not self.player.finished:
+            self.player.play_entry(self.add_song(track, next_up=True))
             return
-        current = self.player.displayed
-        entry = self.append_entry(track, self.row_after(current["entry"]))
-        self.update_queue(play_next=entry, anchor=current)
-        self.player.play_entry(entry)
+        songs = self.visible_tracks()
+        selected = next((index for index, song in enumerate(songs) if song["id"] == track["id"]), None)
+        if selected is not None:
+            self.playback_source = None
+            self.player.play_entry(self.replace_queue(songs, selected))
 
-    def play_queue_item_if_idle(self, item):
-        if self.player.current is None or self.player.finished:
-            self.play_queue_item(item)
-
-    def play_queue_item(self, item):
-        track = self.entries[item.data(ENTRY)]
-        if (self.player.current is None or self.player.finished) and self.start_library_queue(track):
+    def open_playback_source(self):
+        track = self.player.displayed
+        if not track:
             return
-        if self.player.ident(self.player.displayed) != track["entry"] or not self.player.wants_play:
-            self.player.play_entry(track)
+        if self.pages.currentIndex() != 0:
+            self.navigation.button(0).click()
+            return
+        source = track.get("source")
+        if source in self.playlists:
+            self.open_playlist(source)
+            self.navigation.button(5).click()
+            for row, (_, song) in enumerate(self.playlist_tracks()):
+                if song["id"] == track["id"]:
+                    self.playlist_list.scrollToItem(self.playlist_list.item(row))
+                    break
+        else:
+            self.navigation.button(1).click()
+            if track["id"] not in {song["id"] for song in self.visible_tracks()}:
+                self.favorites_filter.setChecked(False)
+                self.library_artist = None
+                self.library_search.clear()
+                self.show_library_tracks()
+            for row in range(self.library_list.count()):
+                item = self.library_list.item(row)
+                if item.data(ENTRY) == track["id"]:
+                    self.library_list.scrollToItem(item)
+                    break
+
+    def play_queue_entry(self, ident):
+        if ident in self.entries:
+            self.player.play_entry(self.entries[ident])
+
+    def spent_queue_additions(self, anchor):
+        spent = []
+        for song in self.player.queue:
+            ident = song["entry"]
+            if ident == anchor:
+                return spent
+            if song["queued_once"] and ident in self.entries:
+                spent.append(ident)
+        return []
 
     def toggle_shuffle(self, enabled):
-        mode = QAbstractItemView.DragDropMode.InternalMove if not enabled else QAbstractItemView.DragDropMode.NoDragDrop
+        mode = (QAbstractItemView.DragDropMode.NoDragDrop if enabled
+                else QAbstractItemView.DragDropMode.InternalMove)
         self.queue_list.setDragDropMode(mode)
-        self.update_queue(reshuffle=enabled)
-
+        if enabled:
+            self.update_queue(reshuffle=True)
+        else:
+            anchor = self.player.ident(self.player.committed or self.player.displayed)
+            spent = self.spent_queue_additions(anchor)
+            self.queue_order = [ident for ident in self.queue_order if ident not in spent]
+            if spent:
+                index = self.queue_order.index(anchor)
+                self.queue_order[index:index] = spent
+            self.update_queue()
 
     def remove_selected(self):
         item = self.queue_list.currentItem()
         if not item:
             return
-        entry = item.data(ENTRY)
-        if entry in (self.player.ident(self.player.current), self.player.ident(self.player.committed)):
-            self.queue_message.setText("This entry is in use. Switch tracks before removing it.")
+        ident = item.data(ENTRY)
+        if ident == self.player.ident(self.player.committed):
+            self.queue_message.setText("This song is already transitioning in. Try again after the transition.")
             return
-        self.queue_list.takeItem(self.queue_list.row(item))
-        self.entries.pop(entry)
+        self.entries.pop(ident, None)
+        self.queue_order.remove(ident)
         self.update_queue()
 
-    def queue_entries(self):
-        return [
-            self.entries[self.queue_list.item(row).data(ENTRY)]
-            for row in range(self.queue_list.count())
-        ]
-
-    def update_queue(self, *, reshuffle=False, play_next=None, anchor=None):
-        order = self.queue_entries()
-        if self.shuffle_button.isChecked():
-            anchor = anchor or self.player.committed or self.player.displayed
-            anchor_id = self.player.ident(anchor)
-            if reshuffle:
-                shuffle(order)
-                if anchor_id in self.entries:
-                    order.remove(self.entries[anchor_id])
-                    order.insert(0, self.entries[anchor_id])
+    def update_queue(self, *, reshuffle=False, anchor=None, order=None):
+        if order is None:
+            if not self.shuffle_button.isChecked() or reshuffle:
+                order = self.queue_order.copy()
             else:
-                previous = [entry["entry"] for entry in self.player.queue if entry["entry"] in self.entries]
-                existing = set(previous)
-                order = [self.entries[entry] for entry in previous] + [
-                    entry for entry in order if entry["entry"] not in existing
-                ]
-            if play_next:
-                order.remove(play_next)
-                after = next((index + 1 for index, entry in enumerate(order)
-                              if entry["entry"] == anchor_id), 0)
-                order.insert(after, play_next)
-        self.queue_message.clear()
-        self.active_entry = None
-        self.player.set_queue(order)
+                order = [song["entry"] for song in self.player.queue if song["entry"] in self.entries]
+        if reshuffle and self.shuffle_button.isChecked():
+            anchor = anchor or self.player.ident(self.player.committed or self.player.displayed)
+            spent = self.spent_queue_additions(anchor)
+            pending = [ident for ident in order
+                       if self.entries[ident]["queued_once"] and ident != anchor and ident not in spent]
+            order = [ident for ident in order if ident != anchor and not self.entries[ident]["queued_once"]]
+            shuffle(order)
+            order = spent + ([anchor] if anchor in self.entries else []) + pending + order
+        self.queue_view_key = None
+        self.player.set_queue([self.entries[ident] for ident in order])
+
+    def finish_queue_cycle(self):
+        expired = {ident for ident, song in self.entries.items() if song["queued_once"]}
+        if expired:
+            self.queue_order = [ident for ident in self.queue_order if ident not in expired]
+            order = [song["entry"] for song in self.player.queue if song["entry"] not in expired]
+            for ident in expired:
+                del self.entries[ident]
+            self.update_queue(order=order)
+
+    def upcoming_tracks(self):
+        active = self.player.ident(self.player.displayed)
+        order = self.player.queue
+        start = next((index + 1 for index, song in enumerate(order) if song["entry"] == active), 0)
+        return order[start:]
+
+    def reorder_upcoming(self):
+        original = self.upcoming_tracks()
+        if any(song is self.player.committed for song in original):
+            self.queue_view_key = None
+            self.refresh_upcoming()
+            return
+        keys = [self.queue_list.item(index).data(ENTRY) for index in range(self.queue_list.count())]
+        if len(keys) != len(original) or set(keys) != {song["entry"] for song in original}:
+            self.queue_view_key = None
+            self.refresh_upcoming()
+            return
+        prefix = self.queue_order[:len(self.queue_order) - len(original)]
+        self.queue_order = prefix + keys
+        self.update_queue()
 
     def refresh_upcoming(self):
-        player = self.player
-        track = player.displayed
-        next_track = player.following if track else (player.queue[0] if player.queue else None)
-        upcoming = []
-        for _ in range(10):
-            if next_track is None:
-                if player.repeat_queue and len(player.queue) == 1:
-                    next_track = player.queue[0]
-                else:
-                    break
-            upcoming.append(next_track["title"])
-            next_track = player.neighbour(next_track, 1)
-        key = tuple(upcoming)
-        if key != self.upcoming_key:
-            self.upcoming_key = key
-            self.upcoming_list.clear()
-            self.upcoming_list.addItems(upcoming)
+        upcoming = self.upcoming_tracks()
+        key = tuple(song["entry"] for song in upcoming)
+        if key != self.queue_view_key:
+            self.queue_view_key = key
+            self.clear_song_rows(self.queue_list)
+            for song in upcoming:
+                ident = song["entry"]
+                self.add_song_row(self.queue_list, ident, song,
+                                  lambda ident=ident: self.play_queue_entry(ident))
+            self.queue_message.setText("" if upcoming else "No more songs before this queue ends.")
 
     def toggle_play(self):
         selected = self.queue_list.currentItem()
-        self.player.toggle(self.entries[selected.data(ENTRY)] if selected else None)
+        self.player.toggle(self.entries.get(selected.data(ENTRY)) if selected else None)
 
     def seek_release(self):
         if self.drag_entry == self.player.ident(self.player.displayed):
@@ -951,17 +1244,8 @@ class Window(QMainWindow):
         self.refresh_upcoming()
         track = player.displayed
         following = player.following or (player.queue[0] if not track and player.queue else None)
-        identity = player.ident(track)
-        if self.active_entry != identity:
-            self.active_entry = identity
-            for row in range(self.queue_list.count()):
-                item = self.queue_list.item(row)
-                entry = self.entries[item.data(ENTRY)]
-                active = entry["entry"] == identity
-                item.setText(("\u25b8  " if active else "") + entry["title"])
-                font = item.font()
-                font.setBold(active)
-                item.setFont(font)
+        for link in (self.bar_cover, self.bar_title, self.cover, self.title):
+            link.setEnabled(bool(track))
 
         status = player.status
         if not player.queue:
@@ -985,6 +1269,7 @@ class Window(QMainWindow):
         self.play_button.setEnabled(bool(player.queue))
         self.previous_button.setEnabled(bool(track))
         self.next_button.setEnabled(bool(track and player.neighbour(track, 1)))
+        self.shuffle_button.setEnabled(bool(player.queue))
         if self.transport_playing != player.wants_play:
             self.transport_playing = player.wants_play
             if player.wants_play:
@@ -1071,8 +1356,9 @@ STYLE = """
     QLabel[secondary="true"], #artist, #transitionStatus { color:#66645e; }
     #trackTitle { font-size:39px; font-weight:600; }
     #artist { font-size:16px; }
-    QPushButton[artistLink="true"] { color:#66645e; padding:0 2px; }
+    QPushButton[artistLink="true"] { color:#66645e; padding:0; border:0; }
     QPushButton[artistLink="true"]:hover, QPushButton#artist:hover { text-decoration:underline; }
+    QLabel:focus { outline:1px solid #9a968d; }
     #artwork { background:#e5e2db; color:#817e74; font-size:23px; }
     #upNext { border-top:1px solid #dedbd4; }
     #transport { border-top:1px solid #d7d3cc; }
@@ -1086,10 +1372,20 @@ STYLE = """
     QPushButton[songTitle="true"]:hover { background:transparent; text-decoration:underline; }
     QPushButton[libraryAction="true"], QToolButton[libraryAction="true"] { padding:0; font-size:17px; }
     QPushButton[libraryAction="true"]:disabled, QToolButton[libraryAction="true"]:disabled { color:#8a8882; }
+    QPushButton[actionButton="true"], QToolButton[actionButton="true"] {
+        background:#ebe8e0; border:1px solid #d5d0c5; border-radius:7px; padding:7px 12px;
+        font-weight:600;
+    }
+    QPushButton[actionButton="true"]:hover, QToolButton[actionButton="true"]:hover {
+        background:#e2ded3; border-color:#a6a091;
+    }
+    QPushButton[actionButton="true"]:checked { background:#dbe7db; border-color:#7c9a82; color:#294e35; }
+    QPushButton[actionButton="true"]:disabled { background:#efede7; border-color:#e4e0d7; color:#827f75; }
     QPushButton[nav="true"] { text-align:left; padding:8px 11px; }
     QPushButton[nav="true"]:checked { background:#dbd8d0; font-weight:600; }
     QPushButton[transportButton="true"] { padding:0; border-radius:21px; }
     QPushButton[transportButton="true"]:disabled { background:#e9e7e1; }
+    QPushButton[transportButton="true"]:checked { background:#dbe7db; border:1px solid #7c9a82; }
     QPushButton#play { background:#282827; color:#f8f7f3; }
     QPushButton#play:hover { background:#41413f; }
     QPushButton#play:disabled { background:#a29f99; }
@@ -1099,7 +1395,20 @@ STYLE = """
     QListWidget::item:hover { background:#eeebe5; }
     QListWidget#libraryTracks::item { padding:0; }
     QListWidget::item:selected { background:#dedad1; color:#242321; }
-    QComboBox, QDoubleSpinBox { padding:5px 8px; border:1px solid #d4d0c7; border-radius:4px; min-width:135px; }
+    QComboBox, QDoubleSpinBox { padding:6px 9px; border:1px solid #d5d0c5; border-radius:7px; }
+    QComboBox { padding-right:29px; min-width:105px; background:#ebe8e0; }
+    QComboBox:hover { background:#e2ded3; border-color:#a6a091; }
+    QComboBox::drop-down { border:0; width:27px; }
+    QComboBox::down-arrow { image:none; }
+    QComboBox QAbstractItemView { background:#f7f5f0; selection-background-color:#dedad1; color:#252523; }
+    #playlistCards { border:0; }
+    #playlistCards::item { background:#eeebe4; border:1px solid #ddd8cb; border-radius:8px; }
+    #playlistCards::item:hover, #playlistCards::item:selected { background:#e3dfd4; border-color:#aaa492; }
+    QWidget[importCard="true"] { border:1px solid #ded9ce; border-radius:9px; }
+    QLabel[sectionHeading="true"] { font-size:17px; font-weight:650; }
+    QPlainTextEdit { background:#faf9f5; border:1px solid #d6d1c5; border-radius:6px; padding:5px; }
+    QProgressBar { border:1px solid #d5d0c5; border-radius:6px; text-align:center; min-height:24px; }
+    QProgressBar::chunk { background:#adc5ae; border-radius:5px; }
     QSlider::groove:horizontal { background:#dbd7cf; height:4px; border-radius:2px; }
     QSlider::sub-page:horizontal { background:#77746e; border-radius:2px; }
     QSlider::handle:horizontal { background:#57554f; width:10px; margin:-3px 0; border-radius:5px; }

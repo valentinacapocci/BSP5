@@ -18,25 +18,24 @@ Setup creates the local Python environment and installs CPU Torch and TorchAudio
 ## Play a queue
 
 Click a song title in Library to start from that song in the current search
-and sort order. During playback, clicking a song inserts it after the current
-song and switches to it. The song menu can instead schedule it to play next or
-append it to the queue. When stopped, clicking a queued song in the current
-Library results starts a new queue from those results.
+and sort order. During playback, clicking a song switches to it. Use the song's
+menu to **Add to queue** after songs already added for the current turn, or
+**Play next** to put it first.
 
-Queue keeps played entries and loops back to the beginning. Its Up next list
-shows the next ten plays, including wraps. Shuffle randomizes playback order
-without changing the original order, and turning it off restores that order.
-Drag entries to reorder them with Shuffle off. The queue stays in memory for
-the current session and starts empty at the next launch.
+Queue shows the upcoming songs through the end of the current pass. When the
+source list loops, songs added to the queue drop out and the Library or
+playlist order resumes. Drag upcoming rows to reorder them with Shuffle off.
+Shuffle is beside the playback controls. The queue is cleared between launches.
 
-Use **Save queue as playlist** on Queue to save its unshuffled order. On
-**Playlists**, **New playlist** starts empty. **Add songs** shows your full
-library, with a plus for available songs and a check for songs already added.
-Saved queues preserve duplicate entries. Playlists and favorites persist across
-launches.
+Open **Playlists** to browse the covers. **New playlist** starts empty.
+Open a playlist to add songs, play it, or set a cover image from its menu.
+Hearting a song adds it to the built-in **Favorites** playlist and lets you
+filter for it in Library. Delete a track through its Library menu to remove
+it from playlists and the catalogue while preserving the original audio file.
+Click the song or artwork in the playback bar to open Now Playing. From
+Now Playing, click the song or artwork to return to its source.
 
-Use the heart beside a song to favorite it and **Favorites** to filter the
-library. **Song info** in the song's menu shows its artwork, source, estimated
+**Song info** in the song's menu shows its artwork, source, estimated
 tempo, and adaptive readiness. Title, artist credits, album or single, and
 release date can be edited. Later imports keep saved corrections, and local
 files can supply album and date tags when present.
@@ -48,17 +47,20 @@ files can supply album and date tags when present.
 Open **Import** from the sidebar or choose **Import songs** in Library. Use
 **Choose audio files** for local tracks, or paste individual video URLs, one per
 line, and choose **Import YouTube links**. Downloads
-and catalogue lookups happen in the background. BSP5 uses the video title or song
-metadata and duration to look for an unambiguous MusicBrainz recording. When a
-release matches, its cover can be fetched from the Cover Art Archive. An uncertain
-or unavailable match leaves those catalogue details blank while the MP3 stays
-playable. Imported titles omit labels such as “Official Music Video”. Search
+and catalogue lookups happen in the background. BSP5 searches MusicBrainz using
+the title, artist, and duration from either source, plus the album tag when
+available. A match can supply artist credits, the album or other release, and
+its release date. BSP5 tries the Cover Art Archive for the release's cover or
+the cover for another edition of the same release group. If lookup fails or
+the match is ambiguous, BSP5 keeps the available metadata and imports the
+audio. Imported titles omit labels such as “Official Music Video”. Search
 accepts titles, artists, and release names. Click an artist below a song title
 to see that artist’s tracks in the library.
 
 Use links you have permission to download. YouTube extraction may require a
 supported JavaScript runtime such as Deno on PATH. The batch reports individual
-failures and continues with subsequent links.
+failures and continues with subsequent links. Import progress counts songs saved
+to the catalogue.
 
 Imported tracks appear in the library as soon as they are catalogued. The library shows **Preparing** while reusable Beat This and HTDemucs assets are queued or being built, and **Ready** after the completed assets have been verified. **Failed** shows the reason on hover. Reimporting the file retries a failure. Unfinished work is queued again on the next launch, and prepared assets are reused. Playback remains available during preparation.
 

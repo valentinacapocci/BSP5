@@ -4,7 +4,8 @@ import hashlib
 import json
 import shutil
 import subprocess
-from database import put_track
+from database import DATA, put_track
+from music_metadata import online_metadata, video_song_details
 
 EXTENSIONS = {'.mp3', '.wav', '.flac', '.m4a', '.ogg', '.aac', '.aiff'}
 
@@ -43,8 +44,17 @@ def import_audio(paths, report=print, imported=lambda _: None, *, source=None):
             "title": album, "date": tags.get("date") or tags.get("year"),
             "artist": tags.get("album_artist") or tags.get("albumartist") or file_artist,
         } if album else None
-        track_id = put_track(path, (source or {}).get('title') or tags.get('title') or path.stem,
-                             fingerprint(path), duration, source=source,
+        title = (source or {}).get('title') or tags.get('title') or path.stem
+        enriched = source
+        if source is None:
+            lookup_title, artist_hint = video_song_details({
+                "track": tags.get("title"), "title": path.stem.replace("_", " "), "artist": file_artist,
+            })
+            report(f"Looking up song details for {lookup_title}…")
+            enriched = online_metadata(lookup_title, artist_hint, album, duration, DATA / "covers")
+            title = enriched.get("title") or title
+        track_id = put_track(path, title,
+                             fingerprint(path), duration, source=enriched,
                              file_artist=file_artist, file_release=release)
         ids.append(track_id)
         imported(track_id)

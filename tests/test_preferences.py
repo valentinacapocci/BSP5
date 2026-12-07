@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import os
+import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -14,7 +15,7 @@ import numpy as np
 import soundfile as sf
 
 from PySide6.QtCore import QModelIndex, QSettings
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import database
@@ -95,7 +96,7 @@ class Preferences(unittest.TestCase):
                     first.player.skip(step)
                     self.assertIs(first.player.current, order[index])
                     self.assertEqual(first.player.queue, order)
-                    self.assertEqual(first.queue_list.count(), len(order))
+                    self.assertEqual(first.queue_list.count(), len(order) - index - 1)
             self.assertTrue(first.close())
 
             reopened = open_window()
@@ -114,6 +115,75 @@ class Preferences(unittest.TestCase):
             self.assertEqual(last.mode.currentData(), "off")
             self.assertEqual(last.fade_duration.value(), 3.5)
             last.close()
+
+
+class LibraryInterface(unittest.TestCase):
+    def test_upcoming_order_favorites_and_confirmed_deletion(self):
+        with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}):
+            app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            folder = Path(tmp)
+            stack.enter_context(patch.multiple(
+                database, DATA=folder, CACHE=folder / "cache",
+                OUTPUT=folder / "output", DB=folder / "music.db",
+            ))
+            ids = [database.put_track(f"{name}.wav", name, name, 10)
+                   for name in ("A", "B", "C", "D")]
+            database.edit_track(ids[0], "A", ["First", "Second"], "", "")
+            playlist = database.create_playlist("My list", ids[:2])
+            with sqlite3.connect(database.DB) as con:
+                con.execute("ALTER TABLE playlists DROP COLUMN cover")
+                con.execute("PRAGMA user_version=1")
+            database.initialise()
+            self.assertEqual(database.playlist_items(playlist), [(0, ids[0]), (1, ids[1])])
+            database.set_playlist_cover(playlist, b"saved cover")
+            self.assertEqual(database.list_playlists(), [(playlist, "My list", b"saved cover")])
+            window = gui.Window(QSettings(str(folder / "prefs.ini"), QSettings.Format.IniFormat))
+            window.player.clock.stop()
+            window.cover_cache.update({song["path"]: None for song in window.library.values()})
+            stack.callback(window.close)
+            self.assertIsNotNone(app)
+            self.assertEqual(window.playlist_cards.count(), 2)
+            self.assertIsNone(window.playlist_id)
+            self.assertEqual(window.library[ids[0]]["artist_names"], ["First", "Second"])
+            row = window.library_list.itemWidget(window.library_list.item(0))
+            artist_buttons = [button.text() for button in row.findChildren(QPushButton)
+                              if button.property("artistLink")]
+            self.assertEqual(artist_buttons, ["First", "Second"])
+            window.toggle_favorite(window.library[ids[0]])
+            window.open_playlist(gui.FAVORITES)
+            self.assertEqual(window.playlist_list.count(), 1)
+            self.assertTrue(window.playlist_add.isHidden())
+
+            with patch("pcm_playback.Deck.load"), patch("pcm_playback.Deck.play"), \
+                    patch.object(window.player, "standby_at_start", return_value=False):
+                window.open_playlist(playlist)
+                window.play_playlist()
+                window.add_song(window.library[ids[2]])
+                window.add_song(window.library[ids[3]])
+                self.assertEqual([song["id"] for song in window.upcoming_tracks()], [*ids[2:], ids[1]])
+                window.open_playback_source()
+                self.assertEqual(window.pages.currentIndex(), 5)
+                self.assertEqual(window.playlist_id, playlist)
+                window.player.skip(1)
+                self.assertEqual(window.player.current["id"], ids[2])
+                window.shuffle_button.click()
+                window.shuffle_button.click()
+                self.assertEqual([song["id"] for song in window.upcoming_tracks()], [ids[3], ids[1]])
+                for ident in [ids[3], ids[1], ids[0]]:
+                    window.player.skip(1)
+                    self.assertEqual(window.player.current["id"], ident)
+                self.assertEqual([song["id"] for song in window.player.queue], ids[:2])
+                self.assertEqual(window.queue_list.count(), 1)
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                    window.delete_library_track(window.library[ids[0]])
+                self.assertIn(ids[0], window.library)
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                    window.delete_library_track(window.library[ids[0]])
+                self.assertNotIn(ids[0], window.library)
+                self.assertEqual(database.playlist_items(playlist), [(1, ids[1])])
+                self.assertEqual(window.player.current["id"], ids[1])
+
 
 
 class BackgroundTrackPreparation(unittest.TestCase):
@@ -172,7 +242,7 @@ class BackgroundTrackPreparation(unittest.TestCase):
             self.assertEqual(first.library_list.count(), 1)
             track, = first.library.values()
             key = track_key(track)
-            self.assertEqual(first.preparation_labels[key].text(), "Preparing")
+            self.assertEqual(first.preparation_labels[first.library_list][key][0].text(), "Preparing")
             first.add_song(track)
             first.add_song(track)
             self.assertTrue(first.play_button.isEnabled())
@@ -185,7 +255,7 @@ class BackgroundTrackPreparation(unittest.TestCase):
 
             reopened = self.open_window()
             self.assertEqual(reopened.player.queue, [])
-            self.wait_for(lambda: reopened.preparation_labels[key].text() == "Ready")
+            self.wait_for(lambda: reopened.preparation_labels[reopened.library_list][key][0].text() == "Ready")
             self.assertEqual(len(calls), 2)
             self.assertIsNotNone(database.tracks()[0]["analysis"])
             self.close_window(reopened)
@@ -197,17 +267,17 @@ class BackgroundTrackPreparation(unittest.TestCase):
         with patch("player.prepare", side_effect=fail) as worker, patch("player.log.exception"):
             first = self.open_window()
             first.import_files()
-            self.wait_for(lambda: first.preparation_labels and
-                          next(iter(first.preparation_labels.values())).text() == "Failed")
-            label, = first.preparation_labels.values()
+            self.wait_for(lambda: first.preparation_labels[first.library_list] and
+                          next(iter(first.preparation_labels[first.library_list].values()))[0].text() == "Failed")
+            (label,), = first.preparation_labels[first.library_list].values()
             self.assertEqual(label.toolTip(), "Could not read the track")
             self.assertIn("Could not read the track", database.tracks()[0]["preparation_error"])
             self.close_window(first)
             reopened = self.open_window()
-            self.assertEqual(next(iter(reopened.preparation_labels.values())).text(), "Failed")
+            self.assertEqual(next(iter(reopened.preparation_labels[reopened.library_list].values()))[0].text(), "Failed")
             self.assertFalse(reopened.player.pending_tracks)
             self.assertEqual(worker.call_count, 1)
             reopened.import_files()
             self.wait_for(lambda: worker.call_count == 2 and reopened.player.job is None)
-            self.assertEqual(next(iter(reopened.preparation_labels.values())).text(), "Failed")
+            self.assertEqual(next(iter(reopened.preparation_labels[reopened.library_list].values()))[0].text(), "Failed")
             self.close_window(reopened)

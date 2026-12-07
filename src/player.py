@@ -85,6 +85,7 @@ class Player(QObject):
     changed = Signal()
     preparation_finished = Signal()
     track_preparation_changed = Signal(object)
+    queue_wrapped = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -216,9 +217,12 @@ class Player(QObject):
         for index, candidate in enumerate(self.queue):
             if candidate["entry"] == entry:
                 target = index + step
+                if 0 <= target < len(self.queue):
+                    return self.queue[target]
                 if self.repeat_queue and len(self.queue) > 1:
-                    return self.queue[target % len(self.queue)]
-                return self.queue[target] if 0 <= target < len(self.queue) else None
+                    if step < 0:
+                        return self.queue[-1]
+                    return next((song for song in self.queue if not song.get("queued_once")), None)
         return None
 
     @property
@@ -320,10 +324,25 @@ class Player(QObject):
             if self.phase == "fade":
                 self.standby.play()
         else:
-            track = selected or self.current or (self.queue[0] if self.queue else None)
+            current = self.current if self.current in self.queue else None
+            track = selected or current or (self.queue[0] if self.queue else None)
             if track:
                 self.play_entry(track)
         self.changed.emit()
+
+    def clear_playback(self):
+        self.output.reset()
+        self.active.clear()
+        self.phase = "original"
+        self.current = self.committed = None
+        self.wants_play = self.finished = False
+        self.error = ""
+        self.invalidate()
+        self.changed.emit()
+
+    def wraps_queue(self, outgoing, incoming):
+        return bool(self.queue and outgoing is self.queue[-1] and incoming
+                    and incoming is self.neighbour(outgoing, 1))
 
     def play_entry(self, track, position=0, autoplay=True, reset=True):
         if reset:
@@ -345,7 +364,7 @@ class Player(QObject):
     def skip(self, step):
         track = self.neighbour(self.displayed, step)
         if track:
-            if self.phase == "original" and self.standby_at_start(track):
+            if step > 0 and self.phase == "original" and self.standby_at_start(track):
                 self.wants_play = self.wants_play or bool(self.error) or self.finished
                 length = min(
                     SKIP_FADE_MS, self.duration - self.position,
@@ -358,7 +377,10 @@ class Player(QObject):
                     self.committed = track
                     self.finish_handover()
             else:
+                wrapped = step > 0 and self.wraps_queue(self.displayed, track)
                 self.play_entry(track, autoplay=self.wants_play or bool(self.error) or self.finished)
+                if wrapped:
+                    self.queue_wrapped.emit()
         elif step < 0 and self.displayed:
             self.seek(0)
 
@@ -594,6 +616,7 @@ class Player(QObject):
     def finish_handover(self):
         if self.phase == "bridge":
             log.debug("PCM bridge exit B frame=%d expected=%d", self.standby.cursor, self.bridge.resume_frame)
+        wrapped = self.wraps_queue(self.current, self.committed)
         outgoing = self.active
         self.active, self.standby = self.standby, outgoing
         self.phase = "original"
@@ -601,6 +624,8 @@ class Player(QObject):
         self.error = ""
         self.finished = False
         self.invalidate()
+        if wrapped:
+            self.queue_wrapped.emit()
         if self.wants_play:
             self.active.play()
 
@@ -611,7 +636,8 @@ class Player(QObject):
 
     def advance(self):
         following = self.neighbour(self.current, 1)
-        if following is None and self.repeat_queue and len(self.queue) == 1:
+        if (following is None and self.repeat_queue and len(self.queue) == 1
+                and not self.queue[0].get("queued_once")):
             self.play_entry(self.queue[0], reset=False)
             return
         if self.mode == "adaptive" and following:
@@ -621,10 +647,15 @@ class Player(QObject):
             self.committed = following
             self.finish_handover()
         elif following:
+            wrapped = self.wraps_queue(self.current, following)
             self.play_entry(following, reset=False)
+            if wrapped:
+                self.queue_wrapped.emit()
         else:
             self.finished = True
             self.wants_play = False
+            if self.current and self.current.get("queued_once"):
+                self.queue_wrapped.emit()
 
     def standby_at_start(self, track):
         return (
